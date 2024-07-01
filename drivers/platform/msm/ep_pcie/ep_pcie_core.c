@@ -1958,6 +1958,14 @@ static int ep_pcie_core_clkreq_override(bool config)
 	return 0;
 }
 
+static struct device *ep_pcie_core_get_hdma_handle(void)
+{
+	if (!ep_pcie_dev.pdev)
+		return NULL;
+
+	return &ep_pcie_dev.pdev->dev;
+}
+
 static int ep_pcie_core_config_inact_timer(struct ep_pcie_inactivity *param)
 {
 	struct ep_pcie_dev_t *dev = &ep_pcie_dev;
@@ -4196,6 +4204,7 @@ struct ep_pcie_hw hw_drv = {
 	.mask_irq_event = ep_pcie_core_mask_irq_event,
 	.configure_inactivity_timer = ep_pcie_core_config_inact_timer,
 	.get_capability = ep_pcie_core_get_cap,
+	.get_hdma_handle = ep_pcie_core_get_hdma_handle,
 };
 
 /*
