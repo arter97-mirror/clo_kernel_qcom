@@ -579,6 +579,11 @@ struct msm_geni_serial_port {
 	struct one_wire_uart_config one_wire_uart;
 	u32 cpu_affinity_ids[2];
 	bool cpu_affinity;
+	/* TX KPI context */
+	unsigned long long  tx_kpi_start_time;
+	unsigned int        tx_kpi_xmit_size;
+	unsigned int        tx_kpi_baud;
+	bool                tx_kpi_valid;
 };
 
 static const struct uart_ops msm_geni_serial_pops;
@@ -2342,6 +2347,13 @@ static void msm_geni_uart_gsi_tx_cb(void *ptr)
 	}
 	UART_LOG_DBG(msm_port->ipc_log_misc, msm_port->uport.dev, "%s:End\n",
 		     __func__);
+	/* Acquire: pairs with smp_store_release() in the xfer_tx submit path */
+	if (smp_load_acquire(&msm_port->tx_kpi_valid)) {
+		geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
+				msm_port->uart_kpi, msm_port->tx_kpi_start_time,
+				msm_port->tx_kpi_xmit_size, msm_port->tx_kpi_baud);
+		msm_port->tx_kpi_valid = false;
+	}
 }
 
 static void msm_geni_uart_rx_queue_dma_tre(int index, struct uart_port *uport)
@@ -2860,7 +2872,33 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 	if (msm_port->uart_kpi) {
 		msm_port->uart_kpi_tx[msm_port->kpi_idx].xfer_req_sw.len = msm_port->xmit_size;
 		msm_port->uart_kpi_tx[msm_port->kpi_idx].xfer_req_sw.time_stamp = sched_clock();
+		/* Advance now so an in-flight GSI TX doesn't clobber this slot. */
+		msm_port->kpi_idx++;
+		if (msm_port->kpi_idx >= UART_KPI_TX_RX_INSTANCES)
+			msm_port->kpi_idx = 0;
+
 	}
+
+	/*
+	 * Capture the TX KPI start context here, right before the transfer
+	 * is actually queued to GSI, instead of at msm_geni_serial_start_tx()
+	 * entry. start_tx() can be re-entered (flow control retries,
+	 * uart_write_wakeup) while a previous GSI TX submitted from this
+	 * same worker is still in flight; populating this shared
+	 * (non-indexed) slot at start_tx() entry let a later call overwrite
+	 * the still in-flight transfer's start time/size/baud before its
+	 * completion callback (msm_geni_uart_gsi_tx_cb) consumed them,
+	 * under-reporting the "took" time and producing a negative
+	 * throughput deviation. This point is reached only once per actual
+	 * submission, after all early-return checks above have passed, so
+	 * the slot is guaranteed to correspond to the transfer this
+	 * callback invocation will complete.
+	 */
+	msm_port->tx_kpi_start_time = sched_clock();
+	msm_port->tx_kpi_xmit_size  = xmit_size;
+	msm_port->tx_kpi_baud       = msm_port->cur_baud;
+	/* Release: ensure start_time/xmit_size/baud are visible before valid */
+	smp_store_release(&msm_port->tx_kpi_valid, true);
 
 	msm_port->gsi->tx_desc = dmaengine_prep_slave_sg(msm_port->gsi->tx_c,
 							 msm_port->gsi->tx_sg,
@@ -2879,6 +2917,10 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 	if (dma_submit_error(tx_cookie)) {
 		pr_err("%s: dmaengine_submit failed (%d)\n", __func__, tx_cookie);
 		dmaengine_terminate_all(msm_port->gsi->tx_c);
+		msm_port->tx_kpi_valid = false;
+		if (msm_port->uart_kpi)
+			msm_port->kpi_idx = (msm_port->kpi_idx + UART_KPI_TX_RX_INSTANCES - 1) %
+					     UART_KPI_TX_RX_INSTANCES;
 		return;
 	}
 	reinit_completion(&msm_port->tx_xfer);
@@ -2889,10 +2931,6 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 					      (POLL_WAIT_TIMEOUT_MSEC));
 	UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev,
 		     "%s: End\n", __func__);
-	geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
-			       msm_port->uart_kpi, start_time,
-			       msm_port->xmit_size, msm_port->cur_baud);
-
 	return;
 exit_gsi_tx_xfer:
 	if (!msm_port->split_dma_tre.immediate_dma_in_progress)
@@ -2903,6 +2941,10 @@ exit_gsi_tx_xfer:
 		     "%s: Failed to prep Tx descriptor", __func__);
 	geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
 			       msm_port->uart_kpi, start_time, 0, 0);
+	msm_port->tx_kpi_valid = false;
+	if (msm_port->uart_kpi)
+		msm_port->kpi_idx = (msm_port->kpi_idx + UART_KPI_TX_RX_INSTANCES - 1) %
+				     UART_KPI_TX_RX_INSTANCES;
 }
 
 static void msm_geni_uart_gsi_cancel_tx(struct work_struct *work)
@@ -3373,9 +3415,6 @@ static void msm_geni_serial_start_tx(struct uart_port *uport)
 			goto check_flow_ctrl;
 		queue_work(msm_port->tx_wq, &msm_port->tx_xfer_work);
 	}
-	geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
-			       msm_port->uart_kpi, start_time,
-			       msm_port->xmit_size, msm_port->cur_baud);
 	return;
 check_flow_ctrl:
 	geni_ios = geni_read_reg(uport->membase, SE_GENI_IOS);
