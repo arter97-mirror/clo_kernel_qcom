@@ -2688,7 +2688,7 @@ static void drm_dp_mst_link_probe_work(struct work_struct *work)
 	drm_dp_mst_topology_put_mstb(mstb);
 
 	mutex_unlock(&mgr->probe_lock);
-	if (ret > 0)
+	if (ret > 0 && !mgr->suppress_hotplug_event)
 		drm_kms_helper_hotplug_event(dev);
 }
 
@@ -4046,7 +4046,7 @@ static void drm_dp_mst_up_req_work(struct work_struct *work)
 	}
 	mutex_unlock(&mgr->probe_lock);
 
-	if (send_hotplug)
+	if (send_hotplug && !mgr->suppress_hotplug_event)
 		drm_kms_helper_hotplug_event(mgr->dev);
 }
 
@@ -5067,7 +5067,7 @@ static void drm_dp_delayed_destroy_work(struct work_struct *work)
 		}
 	} while (go_again);
 
-	if (send_hotplug)
+	if (send_hotplug && !mgr->suppress_hotplug_event)
 		drm_kms_helper_hotplug_event(mgr->dev);
 }
 
