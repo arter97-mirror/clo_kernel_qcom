@@ -809,6 +809,7 @@ struct drm_dp_mst_topology_mgr {
 	 */
 	struct work_struct up_req_work;
 
+	bool suppress_hotplug_event : 1;
 #if IS_ENABLED(CONFIG_DRM_DEBUG_DP_MST_TOPOLOGY_REFS)
 	/**
 	 * @topology_ref_history_lock: protects
