@@ -23,6 +23,7 @@
 #include <linux/soc/qcom/qti_pmic_glink.h>
 #include <linux/soc/qcom/battery_charger.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
+#include <drm/drm_panel.h>
 #ifdef CONFIG_QTI_CHARGER_NFC_VREG
 #include "qti_charger_boost_lib.h"
 #include <linux/kernel.h>
@@ -313,6 +314,8 @@ struct battery_chg_dev {
 	struct psy_state		psy_list[PSY_TYPE_MAX];
 	struct dentry			*debugfs_dir;
 	void				*notifier_cookie;
+	struct drm_panel_follower	panel_follower;
+	bool				is_panel_follower;
 	/* extcon for VBUS/ID notification for USB for micro USB */
 	struct extcon_dev		*extcon;
 	u32				*thermal_levels;
@@ -2842,6 +2845,50 @@ static void panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 	}
 }
 
+static int battery_chg_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct battery_chg_dev *bcdev = container_of(follower,
+						     struct battery_chg_dev,
+						     panel_follower);
+
+	battery_chg_notify_enable(bcdev);
+	return 0;
+}
+
+static int battery_chg_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct battery_chg_dev *bcdev = container_of(follower,
+						     struct battery_chg_dev,
+						     panel_follower);
+
+	battery_chg_notify_disable(bcdev);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs battery_chg_panel_follower_funcs = {
+	.panel_prepared = battery_chg_panel_prepared,
+	.panel_unpreparing = battery_chg_panel_unpreparing,
+};
+
+static int battery_chg_register_panel_follower(struct battery_chg_dev *bcdev)
+{
+	int rc;
+
+	if (!of_find_property(bcdev->dev->of_node, "panel", NULL))
+		return 0;
+
+	bcdev->panel_follower.funcs = &battery_chg_panel_follower_funcs;
+
+	rc = drm_panel_add_follower(bcdev->dev, &bcdev->panel_follower);
+	if (rc < 0) {
+		dev_err(bcdev->dev, "Failed to register panel follower, rc=%d\n", rc);
+		return rc;
+	}
+
+	bcdev->is_panel_follower = true;
+	return rc;
+}
+
 static int battery_chg_register_panel_notifier(struct battery_chg_dev *bcdev)
 {
 	struct device_node *np = bcdev->dev->of_node;
@@ -2852,7 +2899,7 @@ static int battery_chg_register_panel_notifier(struct battery_chg_dev *bcdev)
 
 	count = of_count_phandle_with_args(np, "qcom,display-panels", NULL);
 	if (count <= 0)
-		return 0;
+		return battery_chg_register_panel_follower(bcdev);
 
 	for (i = 0; i < count; i++) {
 		pnode = of_parse_phandle(np, "qcom,display-panels", i);
@@ -3231,6 +3278,8 @@ error:
 reg_error:
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
+	if (bcdev->is_panel_follower)
+		drm_panel_remove_follower(&bcdev->panel_follower);
 	return rc;
 }
 
@@ -3245,6 +3294,8 @@ static void battery_chg_remove(struct platform_device *pdev)
 
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
+	if (bcdev->is_panel_follower)
+		drm_panel_remove_follower(&bcdev->panel_follower);
 
 	device_init_wakeup(bcdev->dev, false);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
