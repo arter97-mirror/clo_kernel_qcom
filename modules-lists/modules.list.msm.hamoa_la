@@ -100,6 +100,7 @@ gh_rm_heap_manager.ko
 ps883x.ko
 qcom_ice.ko
 dwc3-msm.ko
+dwc3-qcom-mp.ko
 ufs-qcom.ko
 ufshcd-crypto-qti.ko
 videocc-sm8550.ko
