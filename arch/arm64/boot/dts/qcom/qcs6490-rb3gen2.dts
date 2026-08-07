@@ -828,6 +828,10 @@
 	status = "okay";
 };
 
+&pcieport0 {
+	wake-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
+};
+
 &pcie1_phy {
 	vdda-phy-supply = <&vreg_l10c_0p88>;
 	vdda-pll-supply = <&vreg_l6b_1p2>;
