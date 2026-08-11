@@ -20,6 +20,7 @@
 #include <linux/soc/qcom/geni-se.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <linux/delay.h>
 #include <trace/events/spi.h>
 
 /* SPI SE specific registers and respective register fields */
@@ -77,8 +78,36 @@
 /* BIT(6): toggle CS between TX and RX phases of a SPI_TX_RX command */
 #define SPI_CS_TOGGLE_TX_RX	BIT(6)
 
+/*
+ * Polling threshold: disable IRQ for transfers whose estimated transfer time
+ * is under ~130us. At this point kernel thread wakeup latency from
+ * wait_for_completion_timeout() dominates the total transfer time.
+ */
+#define SPI_POLL_THRESHOLD_US	130
+
 /* Extra margin added to computed IRQ-mode completion timeout (ms). */
 #define SPI_TIMEOUT_MARGIN_MS		200
+
+/*
+ * Per-transfer overhead expressed as equivalent byte count at the SPI clock.
+ * Accounts for CS setup/hold and command dispatch latency.
+ * TX: ~6 bytes (~2.8us at 17MHz), RX: ~9 bytes (~4.2us at 17MHz).
+ */
+#define SPI_POLL_OVERHEAD_TX_BYTES	6
+#define SPI_POLL_OVERHEAD_RX_BYTES	9
+
+/*
+ * Sleep for 50% of the estimated transfer time before polling.
+ * Accounts for usleep_range wakeup latency (~40-60us), ensuring we
+ * wake up slightly before completion and catch it in the poll loop.
+ */
+#define POLL_SLEEP_PCT			50
+
+/*
+ * Sleep estimates below this value use udelay (busy-wait); above it
+ * use usleep_range to avoid burning CPU on longer waits.
+ */
+#define POLL_UDELAY_CUTOFF_US		50
 
 #define GSI_LOOPBACK_EN		BIT(0)
 #define GSI_CS_TOGGLE		BIT(3)
@@ -132,6 +161,8 @@ struct spi_geni_master {
 	struct dma_chan *tx;
 	struct dma_chan *rx;
 	int cur_xfer_mode;
+	unsigned long polling_byte_limit;
+	bool polling_mode;
 };
 
 static void spi_slv_setup(struct spi_geni_master *mas)
@@ -183,8 +214,13 @@ static void handle_se_timeout(struct spi_controller *spi,
 	unsigned long time_left;
 	struct geni_se *se = &mas->se;
 	const struct spi_transfer *xfer;
+	bool restore_irq = false;
 
 	spin_lock_irq(&mas->lock);
+	if (mas->polling_mode) {
+		mas->polling_mode = false;
+		restore_irq = true;
+	}
 	if (mas->cur_xfer_mode == GENI_SE_FIFO)
 		writel(0, se->base + SE_GENI_TX_WATERMARK_REG);
 
@@ -198,12 +234,17 @@ static void handle_se_timeout(struct spi_controller *spi,
 		 * doesn`t support CMD Cancel sequnece
 		 */
 		spin_unlock_irq(&mas->lock);
+		if (restore_irq)
+			enable_irq(mas->irq);
 		goto reset_if_dma;
 	}
 
 	reinit_completion(&mas->cancel_done);
 	geni_se_cancel_m_cmd(se);
 	spin_unlock_irq(&mas->lock);
+
+	if (restore_irq)
+		enable_irq(mas->irq);
 
 	time_left = wait_for_completion_timeout(&mas->cancel_done, HZ);
 	if (time_left)
@@ -379,6 +420,9 @@ static int geni_spi_set_clock_and_bw(struct spi_geni_master *mas,
 	ret = geni_icc_set_bw(se);
 	if (ret)
 		return ret;
+
+	/* polling threshold: transfers shorter than ~130 us at cur_speed_hz */
+	mas->polling_byte_limit = clk_hz / (BITS_PER_BYTE * USEC_PER_SEC / SPI_POLL_THRESHOLD_US);
 
 	return 0;
 }
@@ -859,6 +903,127 @@ static void geni_spi_handle_rx(struct spi_geni_master *mas)
 	mas->rx_rem_bytes -= rx_bytes;
 }
 
+/*
+ * Poll hardware registers directly instead of calling the ISR from process
+ * context. Handles both FIFO and DMA modes. Returns true when the transfer
+ * is complete.
+ * For DMA mode, M_CMD_DONE_EN can fire before TX/RX DMA done — check both
+ * tx_rem_bytes and rx_rem_bytes are zero to ensure DMA has finished.
+ */
+static bool spi_geni_poll_check(struct spi_geni_master *mas,
+				struct spi_controller *spi)
+{
+	struct geni_se *se = &mas->se;
+	u32 m_irq;
+
+	m_irq = readl(se->base + SE_GENI_M_IRQ_STATUS);
+	if (!m_irq)
+		return false;
+
+	if (mas->cur_xfer_mode == GENI_SE_FIFO) {
+		if ((m_irq & M_RX_FIFO_WATERMARK_EN) || (m_irq & M_RX_FIFO_LAST_EN))
+			geni_spi_handle_rx(mas);
+		if (m_irq & M_TX_FIFO_WATERMARK_EN)
+			geni_spi_handle_tx(mas);
+	} else if (mas->cur_xfer_mode == GENI_SE_DMA) {
+		u32 dma_tx = readl_relaxed(se->base + SE_DMA_TX_IRQ_STAT);
+		u32 dma_rx = readl_relaxed(se->base + SE_DMA_RX_IRQ_STAT);
+
+		if (dma_tx)
+			writel(dma_tx, se->base + SE_DMA_TX_IRQ_CLR);
+		if (dma_rx)
+			writel(dma_rx, se->base + SE_DMA_RX_IRQ_CLR);
+		if (dma_tx & TX_DMA_DONE)
+			mas->tx_rem_bytes = 0;
+		if (dma_rx & RX_DMA_DONE) {
+			struct spi_transfer *xfer = mas->cur_xfer;
+
+			if (xfer && xfer->rx_sg.nents)
+				dma_sync_sgtable_for_cpu(spi->cur_rx_dma_dev,
+							 &xfer->rx_sg,
+							 DMA_FROM_DEVICE);
+			mas->rx_rem_bytes = 0;
+		}
+	}
+
+	writel(m_irq, se->base + SE_GENI_M_IRQ_CLEAR);
+
+	if ((m_irq & M_CMD_DONE_EN) &&
+	    !mas->tx_rem_bytes && !mas->rx_rem_bytes) {
+		spi_finalize_current_transfer(spi);
+		mas->cur_xfer = NULL;
+		mas->tx_xfer = NULL;
+		return true;
+	}
+
+	return false;
+}
+
+static int spi_geni_polling_wait(struct spi_geni_master *mas, unsigned int len)
+{
+	struct spi_controller *spi = dev_get_drvdata(mas->dev);
+	unsigned int overhead;
+	unsigned long timeout_us;
+	unsigned long sleep_us;
+	ktime_t deadline;
+
+	overhead = (mas->cur_xfer && mas->cur_xfer->rx_buf) ?
+		   SPI_POLL_OVERHEAD_RX_BYTES : SPI_POLL_OVERHEAD_TX_BYTES;
+
+	timeout_us = DIV_ROUND_UP(USEC_PER_SEC *
+				  (BITS_PER_BYTE * (len + overhead)),
+				  mas->cur_speed_hz);
+
+	if (spi_geni_poll_check(mas, spi))
+		return 0;
+
+	/*
+	 * Sleep for a fraction of the estimated transfer time before polling.
+	 * Use udelay for short sleeps (no scheduler overhead) and usleep_range
+	 * for longer ones.
+	 */
+	if (timeout_us) {
+		sleep_us = timeout_us * POLL_SLEEP_PCT / 100;
+		if (sleep_us <= POLL_UDELAY_CUTOFF_US)
+			udelay(sleep_us);
+		else
+			usleep_range(sleep_us, sleep_us + 1);
+	}
+
+	if (spi_geni_poll_check(mas, spi))
+		return 0;
+
+	deadline = ktime_add_ms(ktime_get(), SPI_TIMEOUT_MARGIN_MS);
+	while (ktime_before(ktime_get(), deadline)) {
+		if (spi_geni_poll_check(mas, spi))
+			return 0;
+		cpu_relax();
+	}
+
+	return -ETIMEDOUT;
+}
+
+static void spi_geni_polling_switch(struct spi_geni_master *mas,
+				    struct spi_device *spi_slv,
+				    unsigned int len)
+{
+	/*
+	 * Enable polling only for RT-priority devices with short transfers.
+	 * polling_byte_limit is derived from SPI_POLL_THRESHOLD_US — below
+	 * this the IRQ wakeup latency dominates transfer time. Covers both
+	 * FIFO and DMA mode short transfers.
+	 */
+	if (spi_slv->rt && len <= mas->polling_byte_limit) {
+		if (!mas->polling_mode) {
+			disable_irq(mas->irq);
+			mas->polling_mode = true;
+		}
+	} else if (mas->polling_mode) {
+		mas->polling_mode = false;
+		enable_irq(mas->irq);
+	}
+}
+
 static int setup_se_xfer(struct spi_transfer *xfer,
 				struct spi_geni_master *mas,
 				u16 mode, struct spi_controller *spi)
@@ -940,12 +1105,16 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 	    xfer->cs_change : !xfer->cs_change)
 		m_params = FRAGMENTATION;
 
+	spi_geni_polling_switch(mas, spi->cur_msg->spi, xfer->len);
+
 	/*
 	 * Lock around right before we start the transfer since our
 	 * interrupt could come in at any time now.
 	 */
 	spin_lock_irq(&mas->lock);
 	geni_se_setup_m_cmd(se, m_cmd, m_params);
+
+	mas->cur_xfer = xfer;
 
 	if (mas->cur_xfer_mode == GENI_SE_DMA) {
 		if (m_cmd & SPI_RX_ONLY)
@@ -960,6 +1129,11 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 	}
 
 	spin_unlock_irq(&mas->lock);
+
+	if (mas->polling_mode)
+		ret = spi_geni_polling_wait(mas, xfer->len);
+	else if (!ret)
+		ret = 1;
 	return ret;
 }
 
@@ -968,7 +1142,6 @@ static int spi_geni_transfer_one(struct spi_controller *spi,
 				 struct spi_transfer *xfer)
 {
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
-	int ret;
 
 	if (spi_geni_is_abort_still_pending(mas))
 		return -EBUSY;
@@ -977,13 +1150,9 @@ static int spi_geni_transfer_one(struct spi_controller *spi,
 	if (!xfer->len)
 		return 0;
 
-	if (mas->cur_xfer_mode == GENI_SE_FIFO || mas->cur_xfer_mode == GENI_SE_DMA) {
-		ret = setup_se_xfer(xfer, mas, slv->mode, spi);
-		/* SPI framework expects +ve ret code to wait for transfer complete */
-		if (!ret)
-			ret = 1;
-		return ret;
-	}
+	if (mas->cur_xfer_mode == GENI_SE_FIFO || mas->cur_xfer_mode == GENI_SE_DMA)
+		return setup_se_xfer(xfer, mas, slv->mode, spi);
+
 	return setup_gsi_xfer(xfer, mas, slv, spi);
 }
 
@@ -995,6 +1164,9 @@ static int spi_geni_wait_for_completion(struct spi_geni_master *mas,
 
 	if (!done || completion_done(done))
 		return 0;
+
+	if (mas->polling_mode)
+		return spi_geni_polling_wait(mas, len);
 
 	ms = 8LL * MSEC_PER_SEC * len;
 	do_div(ms, mas->cur_speed_hz);
@@ -1048,6 +1220,7 @@ static void spi_geni_initiate_xfer(struct spi_controller *spi, struct spi_device
 	}
 
 	geni_se_select_mode(se, xfer_mode);
+	spi_geni_polling_switch(mas, spi_slv, total_len);
 
 	spin_lock_irq(&mas->lock);
 
@@ -1215,8 +1388,13 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	u32 m_irq, dma_tx_status, dma_rx_status;
 
 	m_irq = readl(se->base + SE_GENI_M_IRQ_STATUS);
-	dma_tx_status = readl_relaxed(se->base + SE_DMA_TX_IRQ_STAT);
-	dma_rx_status = readl_relaxed(se->base + SE_DMA_RX_IRQ_STAT);
+	dma_tx_status = 0;
+	dma_rx_status = 0;
+
+	if (mas->cur_xfer_mode == GENI_SE_DMA) {
+		dma_tx_status = readl_relaxed(se->base + SE_DMA_TX_IRQ_STAT);
+		dma_rx_status = readl_relaxed(se->base + SE_DMA_RX_IRQ_STAT);
+	}
 
 	if (!m_irq && !dma_tx_status && !dma_rx_status)
 		return IRQ_NONE;
@@ -1257,6 +1435,7 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 					writel(0, se->base + SE_GENI_TX_WATERMARK_REG);
 					dev_err(mas->dev, "Premature done. tx_rem = %d bpw%d\n",
 						mas->tx_rem_bytes, mas->cur_bits_per_word);
+					mas->tx_rem_bytes = 0;
 				}
 				if (mas->rx_rem_bytes)
 					dev_err(mas->dev, "Premature done. rx_rem = %d bpw%d\n",
@@ -1274,8 +1453,12 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			writel(dma_rx_status, se->base + SE_DMA_RX_IRQ_CLR);
 		if (dma_tx_status & TX_DMA_DONE)
 			mas->tx_rem_bytes = 0;
-		if (dma_rx_status & RX_DMA_DONE)
+		if (dma_rx_status & RX_DMA_DONE) {
+			if (xfer && xfer->rx_sg.nents)
+				dma_sync_sgtable_for_cpu(spi->cur_rx_dma_dev,
+							 &xfer->rx_sg, DMA_FROM_DEVICE);
 			mas->rx_rem_bytes = 0;
+		}
 		if (dma_tx_status & TX_RESET_DONE)
 			complete(&mas->tx_reset_done);
 		if (dma_rx_status & RX_RESET_DONE)
@@ -1284,6 +1467,9 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			spi_finalize_current_transfer(spi);
 			mas->cur_xfer = NULL;
 			mas->tx_xfer = NULL;
+		} else if (!(m_irq & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN))) {
+			spin_unlock(&mas->lock);
+			return IRQ_NONE;
 		}
 	}
 
@@ -1437,6 +1623,10 @@ static void spi_geni_remove(struct platform_device *pdev)
 	/* Unregister _before_ disabling pm_runtime() so we stop transfers */
 	spi_unregister_controller(spi);
 
+	if (mas->polling_mode) {
+		mas->polling_mode = false;
+		enable_irq(mas->irq);
+	}
 	free_irq(mas->irq, spi);
 
 	spi_geni_release_dma_chan(mas);
