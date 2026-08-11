@@ -5,6 +5,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/gpio/consumer.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma/qcom-gpi-dma.h>
@@ -19,6 +20,7 @@
 #include <linux/soc/qcom/geni-se.h>
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
+#include <trace/events/spi.h>
 
 /* SPI SE specific registers and respective register fields */
 #define SE_SPI_CPHA		0x224
@@ -72,6 +74,11 @@
 #define FRAGMENTATION		BIT(2)
 #define TIMESTAMP_AFTER		BIT(3)
 #define POST_CMD_DELAY		BIT(4)
+/* BIT(6): toggle CS between TX and RX phases of a SPI_TX_RX command */
+#define SPI_CS_TOGGLE_TX_RX	BIT(6)
+
+/* Extra margin added to computed IRQ-mode completion timeout (ms). */
+#define SPI_TIMEOUT_MARGIN_MS		200
 
 #define GSI_LOOPBACK_EN		BIT(0)
 #define GSI_CS_TOGGLE		BIT(3)
@@ -108,7 +115,10 @@ struct spi_geni_master {
 	unsigned int cur_bits_per_word;
 	unsigned int tx_rem_bytes;
 	unsigned int rx_rem_bytes;
-	const struct spi_transfer *cur_xfer;
+	/* RX (or only) transfer for the current command. */
+	struct spi_transfer *cur_xfer;
+	/* TX transfer; equals cur_xfer for single-direction transfers. */
+	struct spi_transfer *tx_xfer;
 	struct completion cs_done;
 	struct completion cancel_done;
 	struct completion abort_done;
@@ -180,6 +190,7 @@ static void handle_se_timeout(struct spi_controller *spi,
 
 	xfer = mas->cur_xfer;
 	mas->cur_xfer = NULL;
+	mas->tx_xfer = NULL;
 
 	if (spi->target) {
 		/*
@@ -217,7 +228,11 @@ static void handle_se_timeout(struct spi_controller *spi,
 reset_if_dma:
 	if (mas->cur_xfer_mode == GENI_SE_DMA) {
 		if (xfer) {
-			if (xfer->tx_buf) {
+			/*
+			 * For merged SPI_TX_RX, cur_xfer is the RX-side struct;
+			 * tx_buf lives on tx_xfer. Use tx_xfer for TX FSM reset.
+			 */
+			if (mas->tx_xfer && mas->tx_xfer->tx_buf) {
 				spin_lock_irq(&mas->lock);
 				reinit_completion(&mas->tx_reset_done);
 				writel(1, se->base + SE_DMA_TX_FSM_RST);
@@ -629,6 +644,12 @@ static void spi_geni_release_dma_chan(struct spi_geni_master *mas)
 	}
 }
 
+static int spi_geni_transfer_one(struct spi_controller *spi,
+				 struct spi_device *slv,
+				 struct spi_transfer *xfer);
+static int spi_geni_transfer_one_message(struct spi_controller *spi,
+					 struct spi_message *spi_msg);
+
 static int spi_geni_init(struct spi_geni_master *mas)
 {
 	struct spi_controller *spi = dev_get_drvdata(mas->dev);
@@ -717,6 +738,24 @@ static int spi_geni_init(struct spi_geni_master *mas)
 		writel(spi_tx_cfg, se->base + SE_SPI_TRANS_CFG);
 	}
 
+	/*
+	 * GPI DMA maps each transfer to an individual DMA descriptor and
+	 * cannot merge separate TX and RX transfers into a combined command;
+	 * it uses transfer_one() so each descriptor is submitted separately.
+	 * SPI target mode is clock-follower and must handle each transfer
+	 * individually as driven by the master, so it also uses transfer_one().
+	 * All other modes use transfer_one_message() which merges consecutive
+	 * TX+RX transfers into a single SPI_TX_RX hardware command.
+	 */
+	spi->prepare_message = spi_geni_prepare_message;
+	if (mas->cur_xfer_mode == GENI_GPI_DMA || spi->target) {
+		if (mas->cur_xfer_mode == GENI_GPI_DMA)
+			spi->flags = SPI_CONTROLLER_MUST_TX;
+		spi->transfer_one = spi_geni_transfer_one;
+	} else {
+		spi->transfer_one_message = spi_geni_transfer_one_message;
+	}
+
 out_pm:
 	pm_runtime_put(mas->dev);
 	return ret;
@@ -739,13 +778,14 @@ static unsigned int geni_byte_per_fifo_word(struct spi_geni_master *mas)
 static bool geni_spi_handle_tx(struct spi_geni_master *mas)
 {
 	struct geni_se *se = &mas->se;
+	const struct spi_transfer *xfer = mas->tx_xfer;
 	unsigned int max_bytes;
 	const u8 *tx_buf;
 	unsigned int bytes_per_fifo_word = geni_byte_per_fifo_word(mas);
 	unsigned int i = 0;
 
 	/* Stop the watermark IRQ if nothing to send */
-	if (!mas->cur_xfer) {
+	if (!xfer) {
 		writel(0, se->base + SE_GENI_TX_WATERMARK_REG);
 		return false;
 	}
@@ -754,7 +794,7 @@ static bool geni_spi_handle_tx(struct spi_geni_master *mas)
 	if (mas->tx_rem_bytes < max_bytes)
 		max_bytes = mas->tx_rem_bytes;
 
-	tx_buf = mas->cur_xfer->tx_buf + mas->cur_xfer->len - mas->tx_rem_bytes;
+	tx_buf = xfer->tx_buf + xfer->len - mas->tx_rem_bytes;
 	while (i < max_bytes) {
 		unsigned int j;
 		unsigned int bytes_to_write;
@@ -777,6 +817,7 @@ static bool geni_spi_handle_tx(struct spi_geni_master *mas)
 static void geni_spi_handle_rx(struct spi_geni_master *mas)
 {
 	struct geni_se *se = &mas->se;
+	const struct spi_transfer *xfer = mas->cur_xfer;
 	u32 rx_fifo_status;
 	unsigned int rx_bytes;
 	unsigned int rx_last_byte_valid;
@@ -794,7 +835,7 @@ static void geni_spi_handle_rx(struct spi_geni_master *mas)
 	}
 
 	/* Clear out the FIFO and bail if nowhere to put it */
-	if (!mas->cur_xfer) {
+	if (!xfer) {
 		for (i = 0; i < DIV_ROUND_UP(rx_bytes, bytes_per_fifo_word); i++)
 			readl(se->base + SE_GENI_RX_FIFOn);
 		return;
@@ -803,7 +844,7 @@ static void geni_spi_handle_rx(struct spi_geni_master *mas)
 	if (mas->rx_rem_bytes < rx_bytes)
 		rx_bytes = mas->rx_rem_bytes;
 
-	rx_buf = mas->cur_xfer->rx_buf + mas->cur_xfer->len - mas->rx_rem_bytes;
+	rx_buf = xfer->rx_buf + xfer->len - mas->rx_rem_bytes;
 	while (i < rx_bytes) {
 		u32 fifo_word = 0;
 		u8 *fifo_byte = (u8 *)&fifo_word;
@@ -859,6 +900,7 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 	len = get_xfer_len_in_words(xfer, mas);
 
 	mas->cur_xfer = xfer;
+	mas->tx_xfer = xfer;
 	if (xfer->tx_buf) {
 		m_cmd |= SPI_TX_ONLY;
 		mas->tx_rem_bytes = xfer->len;
@@ -945,6 +987,226 @@ static int spi_geni_transfer_one(struct spi_controller *spi,
 	return setup_gsi_xfer(xfer, mas, slv, spi);
 }
 
+static int spi_geni_wait_for_completion(struct spi_geni_master *mas,
+					struct completion *done,
+					unsigned int len)
+{
+	unsigned long ms;
+
+	if (!done || completion_done(done))
+		return 0;
+
+	ms = 8LL * MSEC_PER_SEC * len;
+	do_div(ms, mas->cur_speed_hz);
+	ms += SPI_TIMEOUT_MARGIN_MS;
+
+	if (!wait_for_completion_timeout(done, msecs_to_jiffies(ms))) {
+		dev_err(mas->dev, "SPI transfer timed out, len: %u mode: %d\n",
+			len, mas->cur_xfer_mode);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+static void spi_geni_initiate_xfer(struct spi_controller *spi, struct spi_device *spi_slv,
+				   struct spi_transfer *rx_xfer, struct spi_transfer *tx_xfer,
+				   u32 m_cmd, u32 m_params)
+{
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	struct geni_se *se = &mas->se;
+	int xfer_mode;
+	unsigned int total_len;
+
+	total_len = tx_xfer->len + (rx_xfer != tx_xfer ? rx_xfer->len : 0);
+	xfer_mode = (total_len <= mas->tx_fifo_depth * geni_byte_per_fifo_word(mas)) ?
+		    GENI_SE_FIFO : GENI_SE_DMA;
+
+	if (!(m_cmd & SPI_TX_RX)) {
+		if (tx_xfer->tx_buf) {
+			u32 tx_trans_len = get_xfer_len_in_words(tx_xfer, mas);
+
+			m_cmd |= SPI_TX_ONLY;
+			writel(tx_trans_len, se->base + SE_SPI_TX_TRANS_LEN);
+			mas->tx_rem_bytes = tx_xfer->len;
+		}
+		if (rx_xfer->rx_buf) {
+			u32 trans_len = get_xfer_len_in_words(rx_xfer, mas);
+
+			m_cmd |= SPI_RX_ONLY;
+			writel(trans_len, se->base + SE_SPI_RX_TRANS_LEN);
+			mas->rx_rem_bytes = rx_xfer->len;
+		}
+	} else {
+		u32 tx_trans_len = get_xfer_len_in_words(tx_xfer, mas);
+		u32 trans_len = get_xfer_len_in_words(rx_xfer, mas);
+
+		writel(tx_trans_len, se->base + SE_SPI_TX_TRANS_LEN);
+		mas->tx_rem_bytes = tx_xfer->len;
+		writel(trans_len, se->base + SE_SPI_RX_TRANS_LEN);
+		mas->rx_rem_bytes = rx_xfer->len;
+	}
+
+	geni_se_select_mode(se, xfer_mode);
+
+	spin_lock_irq(&mas->lock);
+
+	mas->cur_xfer_mode = xfer_mode;
+	spi_trace_log(mas->dev, "xfer mode: %d cmd: %u len: %u\n", xfer_mode, m_cmd, rx_xfer->len);
+
+	/*
+	 * Assign cur_xfer and tx_xfer, and reinit the completion BEFORE
+	 * issuing the M_CMD so the ISR always sees valid transfer pointers
+	 * and never misses the completion.
+	 */
+	mas->cur_xfer = rx_xfer;
+	mas->tx_xfer = tx_xfer;
+	reinit_completion(&spi->xfer_completion);
+
+	geni_se_setup_m_cmd(se, m_cmd, m_params);
+
+	if (xfer_mode == GENI_SE_DMA) {
+		/*
+		 * Sync before arming DMA descriptors — the device must own
+		 * the buffers before hardware starts reading or writing.
+		 */
+		if (rx_xfer->rx_sg.nents) {
+			dma_sync_sgtable_for_device(spi->cur_rx_dma_dev, &rx_xfer->rx_sg,
+						    DMA_FROM_DEVICE);
+			geni_se_rx_init_dma(&mas->se, sg_dma_address(rx_xfer->rx_sg.sgl),
+					    sg_dma_len(rx_xfer->rx_sg.sgl));
+		}
+		if (tx_xfer->tx_sg.nents) {
+			dma_sync_sgtable_for_device(spi->cur_tx_dma_dev, &tx_xfer->tx_sg,
+						    DMA_TO_DEVICE);
+			geni_se_tx_init_dma(&mas->se, sg_dma_address(tx_xfer->tx_sg.sgl),
+					    sg_dma_len(tx_xfer->tx_sg.sgl));
+		}
+	} else if (tx_xfer->tx_buf) {
+		if (geni_spi_handle_tx(mas))
+			writel(mas->tx_wm, se->base + SE_GENI_TX_WATERMARK_REG);
+	}
+
+	spin_unlock_irq(&mas->lock);
+}
+
+static int spi_geni_transfer_one_message(struct spi_controller *spi, struct spi_message *spi_msg)
+{
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	struct spi_device *spi_slv = spi_msg->spi;
+	struct spi_transfer *xfer, *next_xfer, *tx_xfer, *rx_xfer;
+	struct gpio_desc *cs_gpiod = spi_get_csgpiod(spi_slv, 0);
+	bool keep_cs = false;
+	int ret = 0;
+	u32 mode = spi_slv->mode;
+
+	spi_msg->actual_length = 0;
+
+	if (cs_gpiod)
+		gpiod_set_value_cansleep(cs_gpiod, !(spi_slv->mode & SPI_CS_HIGH));
+
+	list_for_each_entry_safe(xfer, next_xfer, &spi_msg->transfers, transfer_list) {
+		u32 m_cmd = 0;
+		u32 m_params = 0;
+		u32 prev_bits_per_word;
+		bool last_xfer;
+		unsigned int wait_length;
+
+		if (!xfer->len)
+			continue;
+
+		trace_spi_transfer_start(spi_msg, xfer);
+		last_xfer = list_is_last(&xfer->transfer_list, &spi_msg->transfers);
+		tx_xfer = xfer;
+		rx_xfer = xfer;
+
+		prev_bits_per_word = mas->cur_bits_per_word;
+		mas->cur_bits_per_word = xfer->bits_per_word ?: spi_slv->bits_per_word;
+
+		/*
+		 * Merge consecutive TX-only + RX-only transfers into a single
+		 * SPI_TX_RX command to eliminate inter-transfer CS toggle overhead.
+		 * Only FIFO mode supports combined TX+RX — check combined length fits.
+		 * Set SPI_CS_TOGGLE_TX_RX when cs_change=1 so hardware toggles
+		 * CS between TX and RX phases.
+		 */
+		if (!last_xfer && xfer->tx_buf && !xfer->rx_buf &&
+		    next_xfer->rx_buf && !next_xfer->tx_buf &&
+		    xfer->speed_hz == next_xfer->speed_hz &&
+		    xfer->bits_per_word == next_xfer->bits_per_word &&
+		    (xfer->len + next_xfer->len) <=
+		     (mas->tx_fifo_depth * geni_byte_per_fifo_word(mas))) {
+			rx_xfer = next_xfer;
+			last_xfer = list_is_last(&rx_xfer->transfer_list, &spi_msg->transfers);
+			if (!last_xfer)
+				next_xfer = list_next_entry(rx_xfer, transfer_list);
+			m_cmd |= SPI_TX_RX;
+			if (tx_xfer->cs_change)
+				m_params |= SPI_CS_TOGGLE_TX_RX;
+
+			trace_spi_transfer_stop(spi_msg, tx_xfer);
+			trace_spi_transfer_start(spi_msg, rx_xfer);
+		}
+
+		/*
+		 * Set FRAGMENTATION to keep CS asserted:
+		 *  - non-last transfer with cs_change=0: CS held between transfers
+		 *  - last transfer with cs_change=1: CS held after message
+		 *    (e.g. TPM TIS SPI keeps CS asserted across header/wait/data)
+		 * Skip for GPIO CS — the GPIO holds CS for the entire message.
+		 */
+		if (!cs_gpiod && (last_xfer ? rx_xfer->cs_change : !rx_xfer->cs_change))
+			m_params |= FRAGMENTATION;
+
+		/* Speed and bits per word can be overridden per transfer */
+		ret = geni_spi_set_clock_and_bw(mas, rx_xfer->speed_hz);
+		if (ret)
+			goto out;
+
+		if (rx_xfer->bits_per_word != prev_bits_per_word)
+			spi_setup_word_len(mas, mode, rx_xfer->bits_per_word);
+
+		spi_geni_initiate_xfer(spi, spi_slv, rx_xfer, tx_xfer, m_cmd, m_params);
+
+		wait_length = tx_xfer->len + (rx_xfer != tx_xfer ? rx_xfer->len : 0);
+		ret = spi_geni_wait_for_completion(mas, &spi->xfer_completion, wait_length);
+		if (ret)
+			goto out;
+
+		if (rx_xfer->rx_sg.nents)
+			dma_sync_sgtable_for_cpu(spi->cur_rx_dma_dev, &rx_xfer->rx_sg,
+						 DMA_FROM_DEVICE);
+
+		trace_spi_transfer_stop(spi_msg, rx_xfer);
+		if (rx_xfer != tx_xfer)
+			spi_msg->actual_length += tx_xfer->len;
+		spi_msg->actual_length += rx_xfer->len;
+
+		spi_transfer_delay_exec(rx_xfer);
+
+		if (cs_gpiod && rx_xfer->cs_change) {
+			if (last_xfer) {
+				keep_cs = true;
+			} else {
+				gpiod_set_value_cansleep(cs_gpiod,
+							 !!(spi_slv->mode & SPI_CS_HIGH));
+				spi_transfer_cs_change_delay_exec(spi_msg, rx_xfer);
+				gpiod_set_value_cansleep(cs_gpiod,
+							 !(spi_slv->mode & SPI_CS_HIGH));
+			}
+		}
+	}
+
+out:
+	if (cs_gpiod && !keep_cs)
+		gpiod_set_value_cansleep(cs_gpiod, !!(spi_slv->mode & SPI_CS_HIGH));
+	if (ret == -ETIMEDOUT)
+		handle_se_timeout(spi, spi_msg);
+	spi_msg->status = ret;
+	spi_finalize_current_message(spi);
+	return 0;
+}
+
 static irqreturn_t geni_spi_isr(int irq, void *data)
 {
 	struct spi_controller *spi = data;
@@ -977,6 +1239,7 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			if (mas->cur_xfer) {
 				spi_finalize_current_transfer(spi);
 				mas->cur_xfer = NULL;
+				mas->tx_xfer = NULL;
 				/*
 				 * If this happens, then a CMD_DONE came before all the
 				 * Tx buffer bytes were sent out. This is unusual, log
@@ -1003,7 +1266,7 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 			}
 		}
 	} else if (mas->cur_xfer_mode == GENI_SE_DMA) {
-		const struct spi_transfer *xfer = mas->cur_xfer;
+		struct spi_transfer *xfer = mas->cur_xfer;
 
 		if (dma_tx_status)
 			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
@@ -1020,6 +1283,7 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 		if (!mas->tx_rem_bytes && !mas->rx_rem_bytes && xfer) {
 			spi_finalize_current_transfer(spi);
 			mas->cur_xfer = NULL;
+			mas->tx_xfer = NULL;
 		}
 	}
 
@@ -1103,8 +1367,6 @@ static int spi_geni_probe(struct platform_device *pdev)
 	spi->num_chipselect = 4;
 	spi->max_speed_hz = 50000000;
 	spi->max_dma_len = 0xffff0; /* 24 bits for tx/rx dma length */
-	spi->prepare_message = spi_geni_prepare_message;
-	spi->transfer_one = spi_geni_transfer_one;
 	spi->can_dma = geni_can_dma;
 	spi->dma_map_dev = dev->parent;
 	spi->auto_runtime_pm = true;
@@ -1142,12 +1404,6 @@ static int spi_geni_probe(struct platform_device *pdev)
 	ret = spi_geni_init(mas);
 	if (ret)
 		return ret;
-
-	/*
-	 * TX is required per GSI spec, see setup_gsi_xfer().
-	 */
-	if (mas->cur_xfer_mode == GENI_GPI_DMA)
-		spi->flags = SPI_CONTROLLER_MUST_TX;
 
 	ret = request_irq(mas->irq, geni_spi_isr, 0, dev_name(dev), spi);
 	if (ret)
