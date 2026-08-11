@@ -156,7 +156,6 @@ struct qcom_geni_serial_port {
 	int wakeup_irq;
 	bool rx_tx_swap;
 	bool cts_rts_swap;
-	bool manual_flow;
 
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
@@ -258,7 +257,7 @@ static void qcom_geni_serial_set_mctrl(struct uart_port *uport,
 	if (mctrl & TIOCM_LOOP)
 		port->loopback = RX_TX_CTS_RTS_SORTED;
 
-	if (port->manual_flow && !(mctrl & TIOCM_RTS) && !uport->suspended)
+	if (!(uport->status & UPSTAT_AUTOCTS) && !(mctrl & TIOCM_RTS) && !uport->suspended)
 		uart_manual_rfr = UART_MANUAL_RFR_EN | UART_RFR_NOT_READY;
 	writel(uart_manual_rfr, uport->membase + SE_UART_MANUAL_RFR);
 	serial_trace_log(uport->dev, "%s: uart_manual_rfr: %0x%x\n", __func__, uart_manual_rfr);
@@ -1358,10 +1357,10 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 
 	if (termios->c_cflag & CRTSCTS) {
 		tx_trans_cfg &= ~UART_CTS_MASK;
-		port->manual_flow = false;
+		uport->status |= UPSTAT_AUTOCTS;
 	} else {
 		tx_trans_cfg |= UART_CTS_MASK;
-		port->manual_flow = true;
+		uport->status &= ~UPSTAT_AUTOCTS;
 	}
 
 	if (baud) {
