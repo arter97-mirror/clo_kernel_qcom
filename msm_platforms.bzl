@@ -24,6 +24,7 @@ load(":pitti.bzl", "define_pitti")
 load(":sdmsteppeauto.bzl", "define_sdmsteppeauto")
 load(":seraph.bzl", "define_seraph")
 load(":seraph_tuivm.bzl", "define_seraph_tuivm")
+load(":volcano_le.bzl", "define_volcano_le")
 
 def define_msm_platforms():
     define_top_level_rules()
@@ -51,3 +52,4 @@ def define_msm_platforms():
     define_neo_la()
     define_mdm9607()
     define_neo_le()
+    define_volcano_le()

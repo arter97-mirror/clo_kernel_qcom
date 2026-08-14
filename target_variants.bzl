@@ -46,6 +46,7 @@ le_32_variants = [
 le_64_targets = [
     # keep sorted
     "pineapple-le",
+    "volcano-le",
 ]
 
 le_64_variants = [
