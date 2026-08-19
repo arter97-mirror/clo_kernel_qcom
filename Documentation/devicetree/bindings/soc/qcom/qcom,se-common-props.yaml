@@ -23,4 +23,14 @@ properties:
       Configure the Serial Engine (SE) to transfer data in QCOM GPI DMA mode.
       By default, FIFO mode (PIO/CPU DMA) will be selected.
 
+  qcom,geni-core-bw:
+    description:
+      qup-core interconnect bandwidth vote in kBps. This path controls
+      SE register access speed and is gated by the QUP core clock,
+      which is platform-fixed and independent of the peripheral data rate.
+      The GENI protocol driver cannot observe the QUP core clock directly;
+      this property lets the board DT express the required vote.
+    enum: [9600, 25000, 50000, 75000, 100000, 118000]
+    default: 25000
+
 additionalProperties: true
