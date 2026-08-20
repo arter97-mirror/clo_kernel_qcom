@@ -934,6 +934,7 @@
 };
 
 &spi3 {
+	qcom,geni-core-bw = <118000>;
 	status = "okay";
 
 	mcp2518fd: can@0 {
