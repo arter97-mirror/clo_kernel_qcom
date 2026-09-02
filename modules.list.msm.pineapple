@@ -25,6 +25,7 @@ pinctrl-msm.ko
 pinctrl-pineapple.ko
 pinctrl-cliffs.ko
 pinctrl-volcano.ko
+pinctrl-spmi-gpio.ko
 sched-walt.ko
 sched-walt-debug.ko
 thermal_pause.ko
@@ -51,6 +52,9 @@ debug-regulator.ko
 qcom-i2c-pmic.ko
 proxy-consumer.ko
 rpmh-regulator.ko
+qcom_pm8008-regulator.ko
+qti-fixed-regulator.ko
+qpnp-lcdb-regulator.ko
 camcc-cliffs.ko
 camcc-pineapple.ko
 qcom-ipcc.ko
@@ -111,3 +115,13 @@ cqhci.ko
 crm.ko
 bcl_pmic5.ko
 qcom-dload-mode.ko
+qcom_glink.ko
+qcom_smd.ko
+qcom_glink_smem.ko
+qmi_helpers.ko
+rproc_qcom_common.ko
+pdr_interface.ko
+pmic_glink.ko
+panel_event_notifier.ko
+qti_battery_charger.ko
+qcom-spmi-wled.ko
