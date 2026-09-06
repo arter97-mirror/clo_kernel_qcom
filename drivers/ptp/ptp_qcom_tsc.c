@@ -185,16 +185,16 @@ static void qcom_tod_read(struct qcom_ptp_tsc *timer, struct timespec64 *ts)
 	sec = readl_relaxed(timer->baseaddr + TSCSS_TSC_READ_CNTCV_HI);
 	nsec = readl_relaxed(timer->baseaddr + TSCSS_TSC_READ_CNTCV_LO);
 
-	pr_debug("CNTR_HI: 0x%x, sec %lld\n",
+	pr_debug("CNTR_HI: 0x%x, sec %u\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI), sec);
-	pr_debug("CNTR_LO: 0x%x nsec %ld\n",
+	pr_debug("CNTR_LO: 0x%x nsec %u\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO), nsec);
 
 	if (timer->tsc_nsec_update) {
 		temp = sec;
 		final = (temp << NSEC_SHFT) | nsec;
 		sec = div_u64_rem(final, NSEC, &nsec);
-		pr_debug("tsc_nsec_update: %d, sec %lld, nsec %ld\n",
+		pr_debug("tsc_nsec_update: %d, sec %u, nsec %u\n",
 						timer->tsc_nsec_update, sec, nsec);
 	}
 
@@ -488,7 +488,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	pr_debug("etu_tsc_sec:%u etu_tsc_nsec:%u etu_tsc_timestamp:%llu\n",
 			etu->etu_tsc_sec, etu->etu_tsc_nsec, etu->etu_tsc_timestamp);
 
-	pr_debug("etu_gctr_sec:%u etu_gctr_nsec:%u global_qtimer:%x\n",
+	pr_debug("etu_gctr_sec:%u etu_gctr_nsec:%u global_qtimer:%llx\n",
 			etu->etu_gctr_sec, etu->etu_gctr_nsec, etu->global_qtimer);
 
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr,
@@ -513,8 +513,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 static irqreturn_t qcom_etu_irq_handler(int irq, void *data)
 {
 	struct qcom_etu_slice *etu = (struct qcom_etu_slice *)data;
-	struct ptp_clock_event extts_event;
-	u32 regval, status;
+	u32 status;
 
 	status = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr,
 					etu->extts_slice_num, TSCSS_TSC_SLICE_ETU_STATUS));
@@ -723,7 +722,6 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 							ptp_clock_info);
 	struct timespec64 ts;
 	unsigned long flags;
-	u32 regval;
 	int slice;
 
 	pr_debug("Request Type %d\n", rq->type);
@@ -765,7 +763,7 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 				/* Get the current timer value */
 				qcom_tod_read(timer, &ts);
 			} else {
-				pr_debug("PTP_CLK_REQ_PEROUT: sec:%u nsec:%u\n",
+				pr_debug("PTP_CLK_REQ_PEROUT: sec:%lld nsec:%u\n",
 					rq->perout.period.sec, rq->perout.period.nsec);
 				ts.tv_sec = rq->perout.period.sec;
 				ts.tv_nsec = rq->perout.period.nsec;
@@ -1068,8 +1066,8 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	}
 
 	timer->timer_baseaddr = devm_ioremap_resource(&pdev->dev, r_mem);
-	if (IS_ERR(timer->baseaddr))
-		return PTR_ERR(timer->baseaddr);
+	if (IS_ERR(timer->timer_baseaddr))
+		return PTR_ERR(timer->timer_baseaddr);
 
 	spin_lock_init(&timer->reg_lock);
 
@@ -1190,7 +1188,7 @@ static const struct of_device_id tsc_of_match[] = {
 	{ .compatible = "qcom,tsc", },
 	{ /* end of table */ }
 };
-MODULE_DEVICE_TABLE(of, timer_tsc_of_match);
+MODULE_DEVICE_TABLE(of, tsc_of_match);
 
 static struct platform_driver qcom_ptp_tsc_driver = {
 	.probe  = qcom_ptp_tsc_probe,
