@@ -1393,8 +1393,16 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (device_property_read_bool(&pdev->dev, "spi-slave"))
 		spi->target = true;
 
-	/* Set the bus quota to a reasonable value for register access */
-	mas->se.icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(CORE_2X_50_MHZ);
+	/*
+	 * GENI_TO_CORE controls SE register access speed, gated by the QUP
+	 * core clock. The SE driver cannot observe the QUP core clock directly
+	 * so the board DT provides the vote via qcom,geni-core-bw (in kBps).
+	 * Default to CORE_2X_50_MHZ if not specified.
+	 */
+	if (device_property_read_u32(&pdev->dev, "qcom,geni-core-bw",
+				     &mas->se.icc_paths[GENI_TO_CORE].avg_bw))
+		mas->se.icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(CORE_2X_50_MHZ);
+
 	mas->se.icc_paths[CPU_TO_GENI].avg_bw = GENI_DEFAULT_BW;
 
 	ret = geni_icc_set_bw(&mas->se);
