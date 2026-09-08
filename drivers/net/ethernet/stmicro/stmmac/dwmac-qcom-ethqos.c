@@ -871,6 +871,9 @@ static int  ethqos_configure_5gbaser(struct qcom_ethqos *ethqos)
 		      RGMII_CONFIG2_RGMII_CLK_SEL_CFG,
 		      RGMII_IO_MACRO_CONFIG2);
 
+	if (ethqos->has_macsec)
+		ethqos_force_macsec_bypass(ethqos);
+
 	return 0;
 }
 
