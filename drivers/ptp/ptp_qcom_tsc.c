@@ -16,6 +16,7 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/ptp_clock_kernel.h>
 #include <linux/platform_device.h>
@@ -119,7 +120,7 @@ struct qcom_ptp_tsc {
 	bool tsc_nsec_update;
 	bool tsc_hw_preload;
 	bool frame_pulse_gen;
-	spinlock_t reg_lock;
+	struct mutex reg_lock;
 	struct delayed_work tsc_preload_poll_work;
 	bool tsc_safety;
 	u32 configured_slice_mask;
@@ -347,23 +348,24 @@ static int qcom_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 	subperiod = TSCSS_DRIFT_CORR_PPM / ppm;
 	subperiod = (subperiod < TSCSS_MIN_SUBPERIOD) ? TSCSS_MIN_SUBPERIOD : subperiod;
 
+	mutex_lock(&timer->reg_lock);
 	qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
+	mutex_unlock(&timer->reg_lock);
 
 	return 0;
 }
 
 static int qcom_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 {
-	unsigned long flags;
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 			ptp_clock_info);
 	struct timespec64 offset;
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 
 	if (timer->pulse_gen_ref_cnt) {
 		pr_err("Frame pulse generation must be disabled for offset correction\n");
-		spin_unlock_irqrestore(&timer->reg_lock, flags);
+		mutex_unlock(&timer->reg_lock);
 		return -EOPNOTSUPP;
 	}
 
@@ -372,20 +374,19 @@ static int qcom_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 
 	qcom_ptp_update_tsc_offset(timer, offset);
 
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 
 	return 0;
 }
 
 static int qcom_ptp_gettime(struct ptp_clock_info *ptp, struct timespec64 *ts)
 {
-	unsigned long flags;
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 								ptp_clock_info);
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 	qcom_tod_read(timer, ts);
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 	return 0;
 }
 
@@ -399,10 +400,9 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc, ptp_clock_info);
 	struct timespec64 delta, tod;
 	struct timespec64 offset;
-	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 
 	pr_debug("TS.sec %lld TS.tv_nsec %ld\n", ts->tv_sec,  ts->tv_nsec);
 
@@ -413,7 +413,7 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 
 		ret = qcom_ptp_update_tsc_cntr(timer, offset);
 
-		spin_unlock_irqrestore(&timer->reg_lock, flags);
+		mutex_unlock(&timer->reg_lock);
 		return ret;
 	}
 
@@ -428,7 +428,7 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 	/* Update the Counter */
 	qcom_ptp_update_tsc_offset(timer, delta);
 
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 	return 0;
 }
 
@@ -661,7 +661,6 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 				     struct ptp_clock_request *rq)
 {
 	void __iomem *base = timer->timer_baseaddr;
-	unsigned long flags;
 	u32 regval;
 
 	/* If the timer is already enabled, update only phase offset */
@@ -705,9 +704,9 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 			TSCSS_TSC_TIMER_CFG), regval, BIT(0));
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 	timer->pulse_gen_ref_cnt++;
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 
 	/* Add phase offset to the o/p pulse */
 	if (rq->perout.flags & PTP_PEROUT_PHASE) {
@@ -721,7 +720,6 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 							ptp_clock_info);
 	struct timespec64 ts;
-	unsigned long flags;
 	int slice;
 
 	pr_debug("Request Type %d\n", rq->type);
@@ -783,9 +781,9 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 					qcom_tsc_set_timer_phase(timer, rq);
 				} else {
 					qcom_tsc_disable_timer(timer, rq->perout.index);
-					spin_lock_irqsave(&timer->reg_lock, flags);
+					mutex_lock(&timer->reg_lock);
 					timer->pulse_gen_ref_cnt--;
-					spin_unlock_irqrestore(&timer->reg_lock, flags);
+					mutex_unlock(&timer->reg_lock);
 				}
 			}
 			pr_debug("PTP_CLK_REQ_PEROUT: Configured timer%d on=%d\n",
@@ -1069,7 +1067,7 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	if (IS_ERR(timer->timer_baseaddr))
 		return PTR_ERR(timer->timer_baseaddr);
 
-	spin_lock_init(&timer->reg_lock);
+	mutex_init(&timer->reg_lock);
 
 	timer->tsc_cfg_ahb_clk = devm_clk_get(&pdev->dev, "cfg_ahb");
 	if (IS_ERR(timer->tsc_cfg_ahb_clk)) {
