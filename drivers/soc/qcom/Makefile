@@ -48,3 +48,4 @@ usb_f_qdss-y			:= f_qdss.o
 obj-$(CONFIG_USB_F_QDSS)	+= usb_f_qdss.o
 obj-$(CONFIG_QCOM_RPROC_MINIDUMP)	+= qcom_rproc_minidump.o
 obj-$(CONFIG_QCOM_MINIDUMP)	  += qcom_minidump.o
+obj-$(CONFIG_TGBMON) += tgbmon.o
