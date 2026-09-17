@@ -1253,14 +1253,28 @@ int smmuv2_hyp_nesting_init(void)
 
 	for_each_smmu(smmu) {
 		u64 page_pa;
+		int j;
+		u32 cb_pages = max(1UL, (1UL << smmu->pgshift) >> PAGE_SHIFT);
 
 		page_pa = (u64)arm_smmu_page_pa(smmu, smmu->host_s2_cb_idx);
 
-		/* Donate the S2 context bank page to hypervisor */
-		ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, 1, true);
+		/* Donate the host S2 context bank page to hypervisor */
+		ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, cb_pages, true);
 		if (ret) {
-			smmu_v2_debug_print("Failed to donate CB page: %d\n", ret);
+			smmu_v2_debug_print("Failed to donate host CB page: %d\n", ret);
 			return ret;
+		}
+
+		/* Donate the guest S2 context bank pages to hypervisor */
+		for (j = 0; j < smmu->num_guest_cb; j++) {
+			int cb_idx = smmu->guest_cb_base + j;
+
+			page_pa = (u64)arm_smmu_page_pa(smmu, cb_idx);
+			ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, cb_pages, true);
+			if (ret) {
+				smmu_v2_debug_print("Failed to donate guest CB[%d] page: %d\n", cb_idx, ret);
+				return ret;
+			}
 		}
 	}
 
