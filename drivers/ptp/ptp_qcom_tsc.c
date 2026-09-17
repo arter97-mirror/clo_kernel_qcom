@@ -14,6 +14,7 @@
 #include <linux/err.h>
 #include <linux/gpio.h>
 #include <linux/init.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -80,6 +81,16 @@
 			(reg_base + num * 0x1000 + offset)
 #define TSC_WRITE_READBACK_RETRIES		2
 #define TSC_RESOLUTION				0x4
+#define DRIFT_POLL_US				10
+#define DRIFT_STATUS				BIT(1)
+#define DRIFT_EN				BIT(2)
+#define DRIFT_IS_JUMP				BIT(31)
+#define DRIFT_SUBPERIOD_MASK			GENMASK(27, 0)
+
+#define DRIFT_DISABLE_TIMEOUT_US					\
+	max_t(u64, div_u64((u64)(TSCSS_DRIFT_CORR_PPM / TSCSS_MIN_SUBPERIOD) * \
+				 TSC_RESOLUTION, \
+				 NSEC_PER_USEC), 1)
 
 struct qcom_etu_slice {
 	char name[10];
@@ -116,7 +127,6 @@ struct qcom_ptp_tsc {
 	int pps_enable;
 	int total_etu_cnt;
 	u32 pulse_gen_ref_cnt;
-	bool is_jump;
 	bool tsc_nsec_update;
 	bool tsc_hw_preload;
 	bool frame_pulse_gen;
@@ -293,31 +303,77 @@ static void qcom_ptp_update_tsc_offset(struct qcom_ptp_tsc *timer,
 /*
  * PTP clock operations
  */
+static bool qcom_ptp_drift_type_matches(u32 duration, bool neg_adj)
+{
+	bool current_neg_adj = !(duration & DRIFT_IS_JUMP);
+
+	return current_neg_adj == neg_adj;
+}
+
+static void qcom_ptp_set_drift_enable(struct qcom_ptp_tsc *timer, u32 cmd, bool enable)
+{
+	cmd = enable ? (cmd | DRIFT_EN) : (cmd & ~DRIFT_EN);
+
+	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, DRIFT_EN);
+}
+
+static int qcom_ptp_disable_drift_corr(struct qcom_ptp_tsc *timer, u32 cmd)
+{
+	int ret;
+
+	qcom_ptp_set_drift_enable(timer, cmd, false);
+
+	ret = readl_poll_timeout(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd,
+				 !(cmd & DRIFT_STATUS), DRIFT_POLL_US, DRIFT_DISABLE_TIMEOUT_US);
+	if (ret)
+		pr_err("timed out disabling dynamic drift correction, cmd=%#x\n", cmd);
+
+	return ret;
+}
+
+static void qcom_ptp_program_drift_corr(struct qcom_ptp_tsc *timer, u32 duration, bool neg_adj,
+					u32 subperiod)
+{
+	duration = neg_adj ? (duration & ~DRIFT_IS_JUMP) : (duration | DRIFT_IS_JUMP);
+
+	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, duration,
+			   DRIFT_IS_JUMP);
+	writel_relaxed(INCR_VAL, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_INCR_VAL);
+	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
+			   DRIFT_SUBPERIOD_MASK);
+}
+
 static int qcom_ptp_enable_drift_corr(struct qcom_ptp_tsc *timer, bool neg_adj, u32 subperiod)
 {
-	u32 cfg, cmd;
+	u32 duration, cmd;
+	int ret;
 
-	cfg = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION);
-	if (!neg_adj) {
-		cfg |= BIT(31);
-		timer->is_jump = true;
-	} else {
-		cfg &= ~BIT(31);
-		timer->is_jump = false;
+	duration = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION);
+	cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
+
+	/*
+	 * SUBPERIOD may be changed while dynamic drift correction is active.
+	 * JUMP_SWALLOW and INCR_VAL may only be changed while it is inactive.
+	 */
+	if ((cmd & DRIFT_STATUS) && qcom_ptp_drift_type_matches(duration, neg_adj)) {
+		tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
+				   DRIFT_SUBPERIOD_MASK);
+		return 0;
 	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, cfg, BIT(31));
+	if (cmd & DRIFT_STATUS) {
+		ret = qcom_ptp_disable_drift_corr(timer, cmd);
+		if (ret)
+			return ret;
 
-	writel_relaxed(INCR_VAL, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_INCR_VAL);
+		cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
+	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
-			GENMASK(27, 0));
+	qcom_ptp_program_drift_corr(timer, duration, neg_adj, subperiod);
+	qcom_ptp_set_drift_enable(timer, cmd, true);
 
-	cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
-	cmd |= BIT(2);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, BIT(2));
-
-	pr_debug("is_jump:%d cfg: %u subperiod:%u cmd:%u\n", timer->is_jump, cfg, subperiod, cmd);
+	pr_debug("configured drift correction: neg_adj=%d duration=%#x subperiod=%u cmd=%#x\n",
+		 neg_adj, duration, subperiod, cmd | DRIFT_EN);
 
 	return 0;
 }
@@ -329,6 +385,7 @@ static int qcom_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 	long ppm = scaled_ppm_to_ppb(scaled_ppm)/1000;
 	bool neg_adj = false;
 	u32 subperiod;
+	int ret;
 
 	if (ppm == 0)
 		return 0;
@@ -349,10 +406,10 @@ static int qcom_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 	subperiod = (subperiod < TSCSS_MIN_SUBPERIOD) ? TSCSS_MIN_SUBPERIOD : subperiod;
 
 	mutex_lock(&timer->reg_lock);
-	qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
+	ret = qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
 	mutex_unlock(&timer->reg_lock);
 
-	return 0;
+	return ret;
 }
 
 static int qcom_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
