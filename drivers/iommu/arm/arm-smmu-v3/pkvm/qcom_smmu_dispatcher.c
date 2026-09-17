@@ -274,6 +274,12 @@ static int qcom_smmu_nesting_detach_dev(struct kvm_hyp_iommu *iommu,
 	return ret;
 }
 
+static int qcom_smmu_nesting_dev_block_dma(struct kvm_hyp_iommu *iommu,
+					   u32 endpoint_id, bool is_host_to_guest)
+{
+	return 0;
+}
+
 static int qcom_smmu_nesting_attach_dev(struct kvm_hyp_iommu *iommu,
 					struct kvm_hyp_iommu_domain *domain,
 					u32 endpoint_id, u32 pasid, u32 pasid_bits,
@@ -486,6 +492,7 @@ struct kvm_iommu_ops qcom_smmu_hyp_nesting_ops = {
 	.dabt_handler                   = qcom_dispatcher_dabt_handler,
 	.attach_dev			= qcom_smmu_nesting_attach_dev,
 	.detach_dev			= qcom_smmu_nesting_detach_dev,
+	.dev_block_dma			= qcom_smmu_nesting_dev_block_dma,
 	.map_pages			= qcom_smmu_nesting_map_pages,
 	.unmap_pages			= qcom_smmu_nesting_unmap_pages,
 	.suspend			= qcom_smmu_nesting_suspend,
