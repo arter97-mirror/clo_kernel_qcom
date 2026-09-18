@@ -6181,7 +6181,7 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 		return -EAGAIN;
 	}
 
-	dev_dbg(dev, "lanes %d, connect %d\n", lanes, dp_connected);
+	dev_info(dev, " Set dp mode : lanes %d, connect %d\n", lanes, dp_connected);
 	/* flush any pending work */
 	flush_work(&mdwc->resume_work);
 	flush_workqueue(mdwc->sm_usb_wq);
@@ -6228,12 +6228,6 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 
 	dbg_log_string("Set DP lanes:%d refcnt:%d\n", lanes, mdwc->refcnt_dp_usb);
 
-	ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
-	if (ret) {
-		dev_err(dev, "failed to setup retimer to DP: %d\n", ret);
-		return ret;
-	}
-
 	if (lanes == 2) {
 		if (!mdwc->in_host_mode) {
 			msleep(20);
@@ -6243,6 +6237,12 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 			 * DP Altmode driver has retry mechanism we return -EAGAIN or -EBUSY.
 			 */
 			return -EAGAIN;
+		}
+
+		ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
+		if (ret) {
+			dev_err(dev, "failed to setup retimer to DP for 2 lane: %d\n", ret);
+			return ret;
 		}
 
 		mutex_lock(&mdwc->role_switch_mutex);
@@ -6263,6 +6263,12 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 	/* flush any pending work */
 	flush_work(&mdwc->resume_work);
 	flush_workqueue(mdwc->sm_usb_wq);
+
+	ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
+	if (ret) {
+		dev_err(dev, "failed to setup retimer to DP for 4 lane: %d\n", ret);
+		return ret;
+	}
 
 	mutex_lock(&mdwc->role_switch_mutex);
 	mdwc->dp_state = DP_4_LANE;
