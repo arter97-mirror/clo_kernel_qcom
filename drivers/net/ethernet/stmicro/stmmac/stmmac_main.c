@@ -5402,7 +5402,7 @@ read_again:
 			err_status = stmmac_check_rx_err_status(priv, &priv->xstats, p,
 								priv->rx_err_log_threshold);
 			if (unlikely(err_status == rx_pkt_error) && priv->plat->report_uevents) {
-				priv->plat->report_uevents(priv, FUSA_ERROR);
+				queue_work(priv->wq, &priv->uevent_work);
 				err_status = discard_frame;
 			}
 		}
@@ -5606,7 +5606,7 @@ read_again:
 			err_status = stmmac_check_rx_err_status(priv, &priv->xstats, p,
 								priv->rx_err_log_threshold);
 			if (unlikely(err_status == rx_pkt_error) && priv->plat->report_uevents) {
-				priv->plat->report_uevents(priv, FUSA_ERROR);
+				queue_work(priv->wq, &priv->uevent_work);
 				err_status = discard_frame;
 			}
 		}
