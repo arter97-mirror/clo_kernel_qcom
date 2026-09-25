@@ -970,14 +970,16 @@
 &pcie0_phy {
 	vdda-phy-supply = <&vreg_l5a>;
 	vdda-pll-supply = <&vreg_l1c>;
-
+	vdda-refgen-supply = <&vreg_l7a>;
+	vdda-qref-supply = <&vreg_l4a>;
 	status = "okay";
 };
 
 &pcie1_phy {
 	vdda-phy-supply = <&vreg_l5a>;
 	vdda-pll-supply = <&vreg_l1c>;
-
+	vdda-refgen-supply = <&vreg_l7a>;
+	vdda-qref-supply = <&vreg_l4a>;
 	status = "okay";
 };
 
