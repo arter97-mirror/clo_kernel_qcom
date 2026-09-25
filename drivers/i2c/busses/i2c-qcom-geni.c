@@ -768,21 +768,23 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 
 	gi2c->err = 0;
 	reinit_completion(&gi2c->done);
-	ret = pm_runtime_get_sync(gi2c->se.dev);
-	if (ret < 0 && gi2c->suspended) {
-		I2C_DBG_LOG(LOG_LVL_VERBOSE, gi2c->se.dev,
-			    "%s: pm_runtime_get_sync failed ! doing force resume\n",
-			    __func__);
-		ret = geni_i2c_runtime_resume(gi2c->se.dev);
-		if (ret) {
-			I2C_ERR_LOG(LOG_LVL_ERROR, gi2c->se.dev,
-				    "error turning SE resources:%d\n", ret);
-			pm_runtime_put_noidle(gi2c->se.dev);
-			/* Set device in suspended since resume failed */
-			pm_runtime_set_suspended(gi2c->se.dev);
-			return ret;
+	if (gi2c->suspended) {
+		ret = pm_runtime_get_sync(gi2c->se.dev);
+		if (ret < 0) {
+			I2C_DBG_LOG(LOG_LVL_VERBOSE, gi2c->se.dev,
+				    "%s: pm_runtime_get_sync failed ! doing force resume\n",
+				    __func__);
+			ret = geni_i2c_runtime_resume(gi2c->se.dev);
+			if (ret) {
+				I2C_ERR_LOG(LOG_LVL_ERROR, gi2c->se.dev,
+					    "error turning SE resources:%d\n", ret);
+				pm_runtime_put_noidle(gi2c->se.dev);
+				/* Set device in suspended since resume failed */
+				pm_runtime_set_suspended(gi2c->se.dev);
+				return ret;
+			}
+			atomic_inc(&dev->power.usage_count);
 		}
-		atomic_inc(&dev->power.usage_count);
 	}
 
 	qcom_geni_i2c_conf(gi2c);
