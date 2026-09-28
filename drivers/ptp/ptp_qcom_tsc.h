@@ -100,6 +100,7 @@
 				 NSEC_PER_USEC), 1)
 
 /* tsc_fault bitmask — written by safety IRQ handler */
+#define TSC_FAULT_READBACK_FAIL			BIT(0)
 #define TSC_FAULT_TSC_CSR_PARITY		BIT(1)
 #define TSC_FAULT_LOCKSTEP_COUNTER		BIT(2)
 #define TSC_FAULT_LOCKSTEP_VALID		BIT(3)
@@ -158,7 +159,7 @@ struct qcom_ptp_tsc {
 	int fusa_irq;
 };
 
-void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask);
+void tsc_write_readback(struct qcom_ptp_tsc *timer, void __iomem *address, u32 regval, u32 rb_mask);
 
 void qcom_tsc_notify_fault(struct qcom_ptp_tsc *timer, u32 fault_mask);
 
