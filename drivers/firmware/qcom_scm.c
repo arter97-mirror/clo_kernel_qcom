@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2010,2015,2019 The Linux Foundation. All rights reserved.
  * Copyright (C) 2015 Linaro Ltd.
- * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #define pr_fmt(fmt)     "qcom-scm: %s: " fmt, __func__
 
@@ -87,6 +87,9 @@ static const u8 qcom_scm_cpu_warm_bits[QCOM_SCM_BOOT_MAX_CPUS] = {
 	BIT(2), BIT(1), BIT(4), BIT(6)
 };
 
+#define QCOM_DLOAD_COMPRESS	BIT(8)
+#define QCOM_DLOAD_DUMP_MASK	(QCOM_DOWNLOAD_FULLDUMP | \
+				 QCOM_DOWNLOAD_MINIDUMP)
 
 #define QCOM_SCM_FLAG_COLDBOOT_CPU0	0x00
 #define QCOM_SCM_FLAG_COLDBOOT_CPU1	0x01
@@ -566,14 +569,19 @@ static int __qcom_scm_set_dload_mode(struct device *dev, enum qcom_download_mode
 void qcom_scm_set_download_mode(enum qcom_download_mode mode)
 {
 	int ret = 0;
+	unsigned int dload_mode = mode;
 	struct device *dev = __scm ? __scm->dev : NULL;
 
+	if (IS_ENABLED(CONFIG_QCOM_DUMP_COMPRESS) &&
+	    (mode & QCOM_DLOAD_DUMP_MASK))
+		dload_mode |= QCOM_DLOAD_COMPRESS;
+
 	if (__scm && __scm->dload_mode_addr) {
-		ret = qcom_scm_io_writel(__scm->dload_mode_addr, mode);
+		ret = qcom_scm_io_writel(__scm->dload_mode_addr, dload_mode);
 	} else if (__qcom_scm_is_call_available(dev,
 				QCOM_SCM_SVC_BOOT,
 				QCOM_SCM_BOOT_SET_DLOAD_MODE)) {
-		ret = __qcom_scm_set_dload_mode(dev, mode);
+		ret = __qcom_scm_set_dload_mode(dev, dload_mode);
 	} else {
 		dev_err(dev,
 			"No available mechanism for setting download mode\n");
@@ -591,6 +599,8 @@ int qcom_scm_get_download_mode(unsigned int *mode)
 
 	if (__scm && __scm->dload_mode_addr) {
 		ret = qcom_scm_io_readl(__scm->dload_mode_addr, mode);
+		if (!ret && IS_ENABLED(CONFIG_QCOM_DUMP_COMPRESS))
+			*mode &= ~QCOM_DLOAD_COMPRESS;
 	} else {
 		dev_err(dev,
 			"No available mechanism for getting download mode\n");

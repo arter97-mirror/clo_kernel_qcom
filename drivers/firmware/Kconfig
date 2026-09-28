@@ -225,6 +225,17 @@ config QCOM_SCM_DOWNLOAD_MODE_DEFAULT
 
 	  Say Y here to enable "download mode" by default.
 
+config QCOM_DUMP_COMPRESS
+	bool "Enable compressed dump collection"
+	depends on QCOM_SCM
+	default n
+	help
+	  When enabled, both full and mini dumps are collected in compressed
+	  form. The compression flag (bit 8 of TCSR_TCSR_BOOT_MISC_DETECT)
+	  is set alongside the dump mode bits whenever a dump mode is set.
+
+	  Say Y here to enable compressed dump support.
+
 config QTEE_SHM_BRIDGE
 	bool "QTI TEE shared memory bridge"
 	depends on QCOM_SCM
