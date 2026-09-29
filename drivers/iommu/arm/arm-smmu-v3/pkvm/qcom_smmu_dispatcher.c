@@ -225,6 +225,7 @@ static int qcom_smmu_nesting_alloc_domain(struct kvm_hyp_iommu_domain *domain, i
 	guest_domain->domain = domain;
 	guest_domain->iommu = NULL;
 	guest_domain->cb_idx = -1;
+	guest_domain->vmid = 0;
 	guest_domain->pgtable = NULL;
 	hyp_spin_lock_init(&guest_domain->pgt_lock);
 
@@ -246,8 +247,8 @@ static void qcom_smmu_nesting_free_domain(struct kvm_hyp_iommu_domain *domain)
 
 	/*
 	 * TODO: force_free_domain can free a domain with attached devices
-	 * (i.e. no detach_dev). Reclaim the guest CB/SMR pool slots here when
-	 * guest_domain->iommu != NULL, else a crashing pVM leaks them.
+	 * (i.e. no detach_dev). Reclaim the guest CB/SMR/VMID pool slots here
+	 * when guest_domain->iommu != NULL, else a crashing pVM leaks them.
 	 */
 
 	hyp_free(guest_domain);

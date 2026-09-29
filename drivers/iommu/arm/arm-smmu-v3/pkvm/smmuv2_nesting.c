@@ -12,6 +12,9 @@ static struct smmu_vendor_data data;
 unsigned long smmu_v2_nested_count;
 struct smmu_v2_nested *smmu_v2_nested_base;
 
+static DEFINE_HYP_SPINLOCK(smmuv2_guest_vmid_lock);
+static unsigned int smmuv2_guest_vmid_owner[ARM_SMMU_VMID_MAX + 1];
+
 #define for_each_smmu(smmu) \
 	for ((smmu) = smmu_v2_nested_base; \
 	     (smmu) != &smmu_v2_nested_base[smmu_v2_nested_count]; \
@@ -33,6 +36,49 @@ static void trace___hyp_printk(u8 fmt_id, u64 a, u64 b, u64 c, u64 d)
 static struct smmu_v2_nested *to_smmu_v2(struct kvm_hyp_iommu *iommu)
 {
 	return container_of(iommu, struct smmu_v2_nested, iommu);
+}
+
+/*
+ * The SMMUv2 VMID namespace is shared across the firmware/TZ/pKVM, so allocate
+ * pVM VMIDs globally to avoid conflicts.
+ */
+static int smmuv2_alloc_guest_vmid(pkvm_handle_t domain_id)
+{
+	unsigned int vmid;
+	int ret = -ENOSPC;
+
+	if (domain_id == ARM_SMMU_GUEST_VMID_INVALID)
+		return -EINVAL;
+
+	hyp_spin_lock(&smmuv2_guest_vmid_lock);
+	for (vmid = ARM_SMMU_VMID_MAX; vmid >= ARM_SMMU_GUEST_VMID_BASE; vmid--) {
+		if (smmuv2_guest_vmid_owner[vmid])
+			continue;
+
+		smmuv2_guest_vmid_owner[vmid] = domain_id;
+		ret = vmid;
+		break;
+	}
+	hyp_spin_unlock(&smmuv2_guest_vmid_lock);
+
+	return ret;
+}
+
+static void smmuv2_free_guest_vmid(pkvm_handle_t domain_id, unsigned int vmid)
+{
+	if (!vmid)
+		return;
+
+	hyp_spin_lock(&smmuv2_guest_vmid_lock);
+	if (vmid < ARM_SMMU_GUEST_VMID_BASE ||
+	    vmid > ARM_SMMU_VMID_MAX ||
+	    smmuv2_guest_vmid_owner[vmid] != domain_id) {
+		hyp_spin_unlock(&smmuv2_guest_vmid_lock);
+		return;
+	}
+
+	smmuv2_guest_vmid_owner[vmid] = ARM_SMMU_GUEST_VMID_INVALID;
+	hyp_spin_unlock(&smmuv2_guest_vmid_lock);
 }
 
 /* Helper functions for register access */
@@ -943,31 +989,37 @@ static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 
 	/* Allocate a CB for this domain, if not yet assigned */
 	if (guest_domain->cb_idx < 0) {
+		guest_cb = -1;
 		for (i = 0; i < smmu->num_guest_cb; i++) {
-			/* Assumption here - domain_id couldn't be 0 */
 			if (smmu->guest_cb_pool[i] == ARM_SMMU_GUEST_CB_FREE) {
-				smmu->guest_cb_pool[i] = (u32)domain_id;
 				guest_cb = i + smmu->guest_cb_base;
-				guest_domain->cb_idx = guest_cb;
-
-				/* Bind domain to this SMMU (v1: single SMMU per domain). */
-				guest_domain->iommu = iommu;
 				break;
 			}
 		}
 
-		if (guest_domain->cb_idx < 0) {
+		if (guest_cb < 0) {
 			kvm_iommu_unlock(iommu);
 			return -ENOSPC;
 		}
 
+		ret = smmuv2_alloc_guest_vmid(domain_id);
+		if (ret < 0) {
+			kvm_iommu_unlock(iommu);
+			return ret;
+		}
+		guest_domain->vmid = ret;
+		guest_domain->cb_idx = guest_cb;
+		/* Bind domain to this SMMU (v1: single SMMU per domain). */
+		guest_domain->iommu = iommu;
+		smmu->guest_cb_pool[i] = (u32)domain_id;
+
 		new_cb = true;
 
-		/* Program CBAR - S2 transl with domain_id as VMID */
+		/* Program CBAR with the separately allocated 8-bit HW VMID. */
 		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S2_TRANS);
-		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_VMID, domain->domain_id);
+		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_VMID, guest_domain->vmid);
 
-		smmuv2_cbar_program(smmu, guest_cb, domain->domain_id, cbar_val);
+		smmuv2_cbar_program(smmu, guest_cb, guest_domain->vmid, cbar_val);
 
 		/* Program the guest S2 CB (TTBR/SCTLR) from the domain page table */
 		smmu_program_stage_2(smmu, guest_cb, guest_domain->pgtable);
@@ -995,6 +1047,8 @@ static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 		if (new_cb) {
 			smmu->guest_cb_pool[guest_cb - smmu->guest_cb_base] =
 				ARM_SMMU_GUEST_CB_FREE;
+			smmuv2_free_guest_vmid(domain_id, guest_domain->vmid);
+			guest_domain->vmid = ARM_SMMU_GUEST_VMID_INVALID;
 			guest_domain->cb_idx = -1;
 			guest_domain->iommu = NULL;
 		}
@@ -1041,6 +1095,9 @@ static int smmuv2_detach_dev(struct kvm_hyp_iommu *iommu,
 	if (guest_cb < 0)
 		return 0;
 
+	if (guest_domain->vmid == ARM_SMMU_GUEST_VMID_INVALID)
+		return -EINVAL;
+
 	kvm_iommu_lock(iommu);
 
 	for (i = 0; i < smmu->num_guest_smr; i++) {
@@ -1064,8 +1121,10 @@ static int smmuv2_detach_dev(struct kvm_hyp_iommu *iommu,
 
 	if (!cb_in_use) {
 		/* Flush the CB's stale S2 entries before returning it to the pool. */
-		arm_smmu_tlb_inv_vmid(smmu, domain->domain_id);
+		arm_smmu_tlb_inv_vmid(smmu, guest_domain->vmid);
+		smmuv2_free_guest_vmid(domain->domain_id, guest_domain->vmid);
 		smmu->guest_cb_pool[guest_cb - smmu->guest_cb_base] = ARM_SMMU_GUEST_CB_FREE;
+		guest_domain->vmid = ARM_SMMU_GUEST_VMID_INVALID;
 		guest_domain->cb_idx = -1;
 		guest_domain->iommu = NULL;
 	}
