@@ -39,6 +39,14 @@
 /* Guest CB pool entry is unallocated*/
 #define ARM_SMMU_GUEST_CB_FREE		0
 
+/*
+ * Stream mapping register (SMR) fields.
+ * ARM_SMMU_SMR_ID is defined as GENMASK(15, 0), but bit 15 is reserved.
+ * Use ARM_SMMU_SMR_RESERVED to track SMR_VALID_BEFORE_DEVASSIGN.
+ */
+#define ARM_SMMU_SMR_RESERVED		BIT(15)
+#define ARM_SMMU_SMR_VALID_BEFORE_DA	ARM_SMMU_SMR_RESERVED
+
 /**
  * struct smmu_v2_nested - SMMUv2 nested virtualization structure
  * @iommu: Base IOMMU structure

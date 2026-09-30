@@ -790,6 +790,107 @@ static const struct iommu_flush_ops arm_smmu_guest_s2_tlb_ops_v2 = {
 };
 
 /* Device attach/detach */
+static bool smmuv2_smr_matches_sid(u32 smr, u32 sid)
+{
+	u32 smr_sid, smr_mask;
+
+	smr_sid = smr & (ARM_SMMU_SMR_ID & ~ARM_SMMU_SMR_RESERVED);
+	smr_mask = (smr & (ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID)) >> 16;
+	sid &= (ARM_SMMU_SMR_ID & ~ARM_SMMU_SMR_RESERVED);
+
+	return !((sid ^ smr_sid) & ~smr_mask);
+}
+
+static bool smmuv2_smr_is_exact_sid(u32 smr, u32 sid)
+{
+	u32 smr_mask = (smr & (ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID)) >> 16;
+
+	return smmuv2_smr_matches_sid(smr, sid) && !smr_mask;
+}
+
+static int smmuv2_dev_block_dma(struct kvm_hyp_iommu *iommu, u32 sid,
+				bool is_host_to_guest)
+{
+	struct smmu_v2_nested *smmu = to_smmu_v2(iommu);
+	u32 smr_val, s2cr_val = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_FAULT);
+	int i, ret = 0;
+	int hw_smr_idx;
+
+	if (!smmuv2_owns_iommu(iommu))
+		return -ENODEV;
+
+	kvm_iommu_lock(iommu);
+
+	if (is_host_to_guest) {
+		/*
+		 * VFIO's blocking domain leaves a valid SMR with a FAULT S2CR.
+		 * The guest attach path programs the SID in a reserved guest SMR,
+		 * so the old host SMR must be invalidated first.
+		 */
+		for (i = 0; i < smmu->num_smr; i++) {
+			if (!(smmu->smr_pool[i] & ARM_SMMU_SMR_VALID) ||
+			    !smmuv2_smr_matches_sid(smmu->smr_pool[i], sid))
+				continue;
+
+			if (!smmuv2_smr_is_exact_sid(smmu->smr_pool[i], sid)) {
+				ret = -EBUSY;
+				goto out_unlock;
+			}
+
+			smmuv2_s2cr_program(smmu, i, smmu->host_s2_cb_idx, s2cr_val);
+
+			smr_val = smmu->smr_pool[i] & ~ARM_SMMU_SMR_VALID;
+			ret = smmuv2_smr_program(smmu, i, smr_val);
+			if (!ret) {
+				smmu->smr_pool[i] |= ARM_SMMU_SMR_VALID_BEFORE_DA;
+				arm_smmu_tlb_inv_vmid(smmu, HOST_S2_VMID);
+			}
+			goto out_unlock;
+		}
+	} else {
+		/*
+		 * detach_dev should have cleared the guest SMR already.
+		 * If there's a force teardown, block the matching guest stream
+		 */
+		for (i = 0; i < smmu->num_guest_smr; i++) {
+			hw_smr_idx = smmu->guest_smr_base + i;
+
+			if (!(smmu->smr_pool[hw_smr_idx] & ARM_SMMU_SMR_VALID) ||
+			    !smmuv2_smr_matches_sid(smmu->smr_pool[hw_smr_idx], sid))
+				continue;
+
+			smmuv2_s2cr_program(smmu, hw_smr_idx, smmu->host_s2_cb_idx,
+					    s2cr_val);
+
+			ret = smmuv2_smr_program(smmu, hw_smr_idx, 0);
+			if (ret)
+				goto out_unlock;
+
+			smmu->guest_smr_pool[i] = ARM_SMMU_GUEST_SMR_FREE;
+			break;
+		}
+
+		for (i = 0; i < smmu->num_smr; i++) {
+			if ((smmu->smr_pool[i] & ARM_SMMU_SMR_VALID) ||
+			    !(smmu->smr_pool[i] & ARM_SMMU_SMR_VALID_BEFORE_DA) ||
+			    !smmuv2_smr_is_exact_sid(smmu->smr_pool[i], sid))
+				continue;
+
+			smr_val = (smmu->smr_pool[i] & ~ARM_SMMU_SMR_VALID_BEFORE_DA) |
+				   ARM_SMMU_SMR_VALID;
+
+			ret = smmuv2_smr_program(smmu, i, smr_val);
+			if (!ret)
+				arm_smmu_tlb_inv_vmid(smmu, HOST_S2_VMID);
+
+			goto out_unlock;
+		}
+	}
+out_unlock:
+	kvm_iommu_unlock(iommu);
+	return ret;
+}
+
 static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 			     struct kvm_hyp_iommu_domain *domain,
 			     u32 sid, u32 pasid, u32 pasid_bits,
@@ -1213,6 +1314,7 @@ const struct smmu_vendor_callbacks v2callbacks = {
 	.dabt_hdl = smmuv2_nesting_dabt_handler,
 	.get_iommu_by_id = smmuv2_get_iommu_by_id,
 	.get_iommu_token_by_id = smmuv2_id_to_token,
+	.dev_block_dma = smmuv2_dev_block_dma,
 	.attach_dev = smmuv2_attach_dev,
 	.detach_dev = smmuv2_detach_dev,
 };

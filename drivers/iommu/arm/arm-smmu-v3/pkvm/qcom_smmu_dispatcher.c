@@ -277,7 +277,21 @@ static int qcom_smmu_nesting_detach_dev(struct kvm_hyp_iommu *iommu,
 static int qcom_smmu_nesting_dev_block_dma(struct kvm_hyp_iommu *iommu,
 					   u32 endpoint_id, bool is_host_to_guest)
 {
-	return 0;
+	int i, ret = -ENODEV;
+
+	/* Route to the vendor that owns this iommu (returns -ENODEV if not). */
+	for (i = 0; i < num_registered_drivers; i++) {
+		if (!registered_drivers[i]->callbacks->dev_block_dma)
+			continue;
+
+		ret = registered_drivers[i]->callbacks->dev_block_dma(iommu,
+								      endpoint_id,
+								      is_host_to_guest);
+		if (ret != -ENODEV)
+			return ret;
+	}
+
+	return ret;
 }
 
 static int qcom_smmu_nesting_attach_dev(struct kvm_hyp_iommu *iommu,
