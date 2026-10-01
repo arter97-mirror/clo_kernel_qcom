@@ -234,6 +234,23 @@ static int qcom_smmu_nesting_alloc_domain(struct kvm_hyp_iommu_domain *domain, i
 	return 0;
 }
 
+static int
+qcom_smmu_nesting_free_domain_resources(struct kvm_hyp_iommu_domain *domain)
+{
+	int i, ret = -ENODEV;
+
+	for (i = 0; i < num_registered_drivers; i++) {
+		if (!registered_drivers[i]->callbacks->free_domain_resources)
+			continue;
+
+		ret = registered_drivers[i]->callbacks->free_domain_resources(domain);
+
+		if (ret != -ENODEV)
+			return ret;
+	}
+	return ret;
+}
+
 static void qcom_smmu_nesting_free_domain(struct kvm_hyp_iommu_domain *domain)
 {
 	struct smmu_nested_guest_domain *guest_domain = domain->priv;
@@ -241,15 +258,12 @@ static void qcom_smmu_nesting_free_domain(struct kvm_hyp_iommu_domain *domain)
 	if (!guest_domain)
 		return;
 
+	if (guest_domain->iommu)
+		qcom_smmu_nesting_free_domain_resources(domain);
+
 	/* Page table is allocated at attach_dev; NULL if never attached. */
 	if (guest_domain->pgtable)
 		kvm_arm_io_pgtable_free(guest_domain->pgtable);
-
-	/*
-	 * TODO: force_free_domain can free a domain with attached devices
-	 * (i.e. no detach_dev). Reclaim the guest CB/SMR/VMID pool slots here
-	 * when guest_domain->iommu != NULL, else a crashing pVM leaks them.
-	 */
 
 	hyp_free(guest_domain);
 	domain->priv = NULL;

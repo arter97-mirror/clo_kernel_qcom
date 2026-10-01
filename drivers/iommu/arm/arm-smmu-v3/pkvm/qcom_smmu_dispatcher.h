@@ -67,6 +67,7 @@ struct smmu_vendor_callbacks {
 			  u32 sid, u32 pasid);
 	int (*dev_block_dma)(struct kvm_hyp_iommu *iommu, u32 endpoint_id,
 			     bool is_host_to_guest);
+	int (*free_domain_resources)(struct kvm_hyp_iommu_domain *domain);
 };
 
 /* SMMU vendor driver structure */
