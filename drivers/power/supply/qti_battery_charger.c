@@ -2881,12 +2881,13 @@ static int battery_chg_register_panel_follower(struct battery_chg_dev *bcdev)
 
 	rc = drm_panel_add_follower(bcdev->dev, &bcdev->panel_follower);
 	if (rc < 0) {
-		dev_err(bcdev->dev, "Failed to register panel follower, rc=%d\n", rc);
-		return rc;
+		/* Panel follower support is optional, don't fail probe over it */
+		dev_warn(bcdev->dev, "Failed to register panel follower, rc=%d\n", rc);
+		return 0;
 	}
 
 	bcdev->is_panel_follower = true;
-	return rc;
+	return 0;
 }
 
 static int battery_chg_register_panel_notifier(struct battery_chg_dev *bcdev)
