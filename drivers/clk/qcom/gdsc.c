@@ -104,14 +104,21 @@ static int gdsc_hwctrl(struct gdsc *sc, bool en)
 static int gdsc_poll_status(struct gdsc *sc, enum gdsc_status status)
 {
 	ktime_t start;
+	int ret;
 
 	start = ktime_get();
 	do {
-		if (gdsc_check_status(sc, status))
+		ret = gdsc_check_status(sc, status);
+		if (ret < 0)
+			return ret;
+		if (ret)
 			return 0;
 	} while (ktime_us_delta(ktime_get(), start) < STATUS_POLL_TIMEOUT_US);
 
-	if (gdsc_check_status(sc, status))
+	ret = gdsc_check_status(sc, status);
+	if (ret < 0)
+		return ret;
+	if (ret)
 		return 0;
 
 	return -ETIMEDOUT;
@@ -438,7 +445,9 @@ static int gdsc_init(struct gdsc *sc)
 
 	} else if (sc->flags & ALWAYS_ON) {
 		/* If ALWAYS_ON GDSCs are not ON, turn them ON */
-		gdsc_enable(&sc->pd);
+		ret = gdsc_enable(&sc->pd);
+		if (ret)
+			return ret;
 		on = true;
 	}
 
@@ -549,31 +558,19 @@ int gdsc_register(struct gdsc_desc *desc,
 
 void gdsc_unregister(struct gdsc_desc *desc)
 {
-	int i;
-	struct device *dev = desc->dev, *pd_dev;
+	struct device *dev = desc->dev;
 	struct gdsc **scs = desc->scs;
 	size_t num = desc->num;
+	int i;
 
-	/* Remove subdomains */
+	of_genpd_del_provider(dev->of_node);
+	gdsc_pm_subdomain_remove(desc, num);
+
 	for (i = 0; i < num; i++) {
 		if (!scs[i])
 			continue;
-		if (scs[i]->parent)
-			pm_genpd_remove_subdomain(scs[i]->parent, &scs[i]->pd);
-		else if (!IS_ERR_OR_NULL(dev->pm_domain))
-			pm_genpd_remove_subdomain(pd_to_genpd(dev->pm_domain), &scs[i]->pd);
-		else if (desc->pmdomains) {
-			for (int j = 0; j < desc->pmdomains->num_pds; j++) {
-				pd_dev = desc->pmdomains->pd_devs[j];
-				if (!IS_ERR_OR_NULL(pd_dev)) {
-					struct generic_pm_domain *genpd =
-						pd_to_genpd(pd_dev->pm_domain);
-					pm_genpd_remove_subdomain(genpd, &scs[i]->pd);
-				}
-			}
-		}
+		pm_genpd_remove(&scs[i]->pd);
 	}
-	of_genpd_del_provider(dev->of_node);
 }
 
 /*
