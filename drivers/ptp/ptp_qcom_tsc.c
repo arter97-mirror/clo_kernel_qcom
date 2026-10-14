@@ -8,136 +8,10 @@
 
 #define pr_fmt(fmt) "qcom_tsc: %s: " fmt, __func__
 
-#include <linux/delay.h>
-#include <linux/clk.h>
-#include <linux/device.h>
-#include <linux/err.h>
-#include <linux/gpio.h>
-#include <linux/init.h>
-#include <linux/iopoll.h>
-#include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/mutex.h>
-#include <linux/pinctrl/consumer.h>
-#include <linux/ptp_clock_kernel.h>
-#include <linux/platform_device.h>
-#include <linux/of_irq.h>
-
-/* Register offset definitions */
-#define TSCSS_TSC_CONTROL_CNTCR			0x0
-#define TSCSS_TSC_PIPELINE_STAGES               0x4
-#define TSCSS_TSC_CONTROL_CNTCV_LO		0x8
-#define TSCSS_TSC_CONTROL_CNTCV_HI		0xC
-#define TSCSS_TSC_CONTROL_CNTCV_FRAC		0x10
-#define TSCSS_TSC_SLEEP_INCR_VAL_LO		0x24
-#define TSCSS_TSC_SLEEP_INCR_VAL_HI		0x28
-#define TSCSS_TSC_DRIFT_CORRECT_INCR_VAL	0x2C
-#define TSCSS_TSC_DRIFT_CORRECT_DURATION	0x30
-#define TSCSS_TSC_DRIFT_CORRECT_DURATION2	0x34
-#define TSCSS_TSC_DRIFT_CORRECT_CMD		0x38
-#define TSCSS_TSC_DRIFT_CORRECT_CMD2		0x3C
-#define TSCSS_TSC_ROLLOVER_VAL			0x3C
-#define TSCSS_TSC_SPARE				0x40
-#define TSCSS_TSC_OFFSET_LO			0x50
-#define TSCSS_TSC_OFFSET_HI			0x54
-#define TSCSS_TSC_FUSA_CFG_STAT			0xF54
-#define TSCSS_TSC_READ_CNTCV_LO			0x1000
-#define TSCSS_TSC_READ_CNTCV_HI			0x1004
-#define TSCSS_TSC_HW_PRELOAD_VAL_LO		0x0060
-#define TSCSS_TSC_HW_PRELOAD_VAL_HI		0x0064
-
-#define TSCSS_TSC_SLICE_ETU_CFG			0x0
-#define TSCSS_TSC_SLICE_ETU_STATUS		0x4
-#define TSCSS_ETU_SLICE_TSC_TS_LO		0x8
-#define TSCSS_ETU_SLICE_TSC_TS_HI		0xC
-#define TSCSS_ETU_SLICE_TS_EVENT_TYPE		0x10
-#define TSCSS_ETU_SLICE_GCTR_TS_LO		0x20
-#define TSCSS_ETU_SLICE_GCTR_TS_HI		0x24
-#define TSCSS_ETU_SLICE_FIFO_CLR		0x30
-#define TSCSS_ETU_SLICE_SW_TRIG_CFG		0x34
-#define TSCSS_ETU_SLICE_TIMER_TRIG_PERIOD	0x38
-#define MAX_ETU_SLICE				32
-
-#define TSCSS_TSC_TIMER_TSC_SOF_PERIOD		0x0
-#define TSCSS_TSC_TIMER_PULSE_WIDTH_REG		0x4
-#define TSCSS_TSC_TIMER_PPS			0x8
-#define TSCSS_TSC_TIMER_CFG			0xC
-#define TSCSS_TSC_TIMER_PHASE_OFFSET		0x10
-#define TSCSS_TSC_TIMER_FUSA_STATUS		0xF4
-#define TSCSS_TIMER_COUNT			16
-#define TSCSS_RESOLUTION			4
-#define TSCSS_TSC_TIMER_BASE(base, idx, offset) \
-			(base + idx * 0x100 + offset)
-
-#define TSCSS_DRIFT_CORR_PPM			1000000L
-#define TSCSS_MIN_SUBPERIOD			6
-#define INCR_VAL				0x8
-#define TSC_PRELOAD_POLLING_DELAY_MS		100
-#define NSEC_SHFT				32
-#define NSEC_MASK				GENMASK_ULL(31, 0)
-#define NSEC					1000000000ULL
-#define XO_MHZ					19200000
-#define TSCSS_TSC_ETU_SLICE_BASE(reg_base, num, offset)	\
-			(reg_base + num * 0x1000 + offset)
-#define TSC_WRITE_READBACK_RETRIES		2
-#define TSC_RESOLUTION				0x4
-#define DRIFT_POLL_US				10
-#define DRIFT_STATUS				BIT(1)
-#define DRIFT_EN				BIT(2)
-#define DRIFT_IS_JUMP				BIT(31)
-#define DRIFT_SUBPERIOD_MASK			GENMASK(27, 0)
-
-#define DRIFT_DISABLE_TIMEOUT_US					\
-	max_t(u64, div_u64((u64)(TSCSS_DRIFT_CORR_PPM / TSCSS_MIN_SUBPERIOD) * \
-				 TSC_RESOLUTION, \
-				 NSEC_PER_USEC), 1)
-
-struct qcom_etu_slice {
-	char name[10];
-	struct ptp_clock *ptp_clock;
-	void __iomem *etu_baseaddr;
-	u64 etu_tsc_timestamp;
-	u64 last_sec;
-	u64 global_qtimer;
-	int extts_enable;
-	int extts_irq;
-	int extts_index;
-	int extts_event_sel;
-	int extts_slice_num;
-	int extts_event_type;
-	u32 etu_tsc_sec;
-	u32 etu_tsc_nsec;
-	u32 etu_gctr_sec;
-	u32 etu_gctr_nsec;
-	bool extts_present;
-};
-
-struct qcom_ptp_tsc {
-	struct	device *dev;
-	void __iomem *baseaddr;
-	void __iomem *etu_baseaddr;
-	void __iomem *timer_baseaddr;
-	void __iomem *mux_addr;
-	struct clk *tsc_cfg_ahb_clk;
-	struct clk *tsc_cntr_clk;
-	struct clk *tsc_etu_clk;
-	struct ptp_clock *ptp_clock;
-	struct ptp_clock_info  ptp_clock_info;
-	struct qcom_etu_slice etu_slice[MAX_ETU_SLICE];
-	int pps_enable;
-	int total_etu_cnt;
-	u32 pulse_gen_ref_cnt;
-	bool tsc_nsec_update;
-	bool tsc_hw_preload;
-	bool frame_pulse_gen;
-	struct mutex reg_lock;
-	struct delayed_work tsc_preload_poll_work;
-	bool tsc_safety;
-	u32 configured_slice_mask;
-};
+#include "ptp_qcom_tsc.h"
 
 /* Write and readback safety critical registers */
-static inline void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask)
+void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask)
 {
 	int retries = TSC_WRITE_READBACK_RETRIES;
 	u32 readback;
@@ -604,45 +478,6 @@ static irqreturn_t qcom_etu_summary_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t qcom_fusa_irq_handler(int irq, void *data)
-{
-	struct qcom_ptp_tsc *timer = data;
-	u32 regval, cfg;
-	int i;
-
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
-
-	/* Check if counter error or valid error */
-	if (regval & BIT(1) || regval & BIT(2)) {
-		regval |= BIT(0);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
-
-		regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
-		regval &= ~BIT(0);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
-	}
-
-	/* Check all the timers and clear the error */
-	for (i = 0; i < TSCSS_TIMER_COUNT; i++) {
-		regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr,
-					i, TSCSS_TSC_TIMER_FUSA_STATUS));
-		/* Check if pulse width, pps or approx error occurred */
-		if (regval & BIT(0) || regval & BIT(1) || regval & BIT(2)) {
-			cfg = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr,
-					    i, TSCSS_TSC_TIMER_CFG));
-			cfg |= BIT(31);
-			tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, i,
-				TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
-
-			cfg &= ~BIT(31);
-			tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, i,
-				TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
-		}
-	}
-
-	return IRQ_HANDLED;
-}
-
 static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 {
 	void __iomem *base = timer->etu_baseaddr;
@@ -1017,53 +852,6 @@ static int qcom_tsc_etu_get_data(struct platform_device *pdev,
 	return 0;
 }
 
-static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
-{
-	u32 regval;
-
-	/* Disable the TSC counter. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
-
-	/* Initiate the counter with known value.(0x11111111) */
-	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
-	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI);
-
-	/* Update the INCR value as 0x1. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~(GENMASK(11, 8));
-	regval |= (0x1 << 8);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, GENMASK(11, 8));
-
-	/* Write the STEP_INCR once. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval |= BIT(12);
-	writel_relaxed(regval, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-
-	/* Read counter and compare the counter value. */
-	if (readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO) -
-			0x11111111 != TSC_RESOLUTION) {
-		pr_err("TSC self test failed counter diff = 0x%x\n",
-			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO) -
-			0x11111111);
-		return -EINVAL;
-	}
-
-	/* Clear the STEP_INCR bit. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~BIT(12);
-	writel_relaxed(regval, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-
-	/* Reset the counter to 0. */
-	writel_relaxed(0x0, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
-	writel_relaxed(0x0, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI);
-
-	return 0;
-}
-
 static int tsc_mux_src_ctrl(struct platform_device *pdev, struct qcom_ptp_tsc *timer)
 {
 	struct resource *r_mem;
@@ -1093,7 +881,7 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	struct qcom_ptp_tsc *timer;
 	struct resource *r_mem;
 	u32 cntr_val, pipeline_stages;
-	int fusa_irq, ret;
+	int ret;
 
 	timer = devm_kzalloc(&pdev->dev, sizeof(*timer), GFP_KERNEL);
 	if (!timer)
@@ -1171,21 +959,10 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	timer->frame_pulse_gen = of_property_read_bool(pdev->dev.of_node,
 							"qcom,tsc-frame-pulse-gen");
 
-	timer->tsc_safety = of_property_read_bool(pdev->dev.of_node,
-							"qcom,tsc-safety");
-
 	if (timer->tsc_hw_preload)
 		INIT_DEFERRABLE_WORK(&timer->tsc_preload_poll_work, tsc_preload_poll);
 
 	timer->ptp_clock_info = qcom_ptp_clock_info;
-
-	if (timer->tsc_safety) {
-		ret = qcom_tsc_self_test(timer);
-		if (ret) {
-			pr_debug("Failed in self test\n");
-			return ret;
-		}
-	}
 
 	timer->ptp_clock = ptp_clock_register(&timer->ptp_clock_info, &pdev->dev);
 	if (IS_ERR(timer->ptp_clock)) {
@@ -1209,18 +986,6 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 		writel_relaxed(0x3B9AC9FF, timer->baseaddr + TSCSS_TSC_ROLLOVER_VAL);
 	} else {
 		cntr_val = 0x1CC;
-		fusa_irq = platform_get_irq_byname(pdev, "tscss_fusa_irq");
-		if (fusa_irq < 0) {
-			dev_warn(&pdev->dev, "FUSA IRQ not available: %d\n", fusa_irq);
-		} else {
-			ret = devm_request_irq(timer->dev, fusa_irq, qcom_fusa_irq_handler,
-						IRQF_TRIGGER_RISING, "tscss_fusa_irq",
-						timer);
-			if (ret)
-				pr_debug("Failed to request fusa IRQ\n");
-			else
-				pr_debug("Fusa IRQ registered ret%d\n", ret);
-		}
 	}
 
 	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, cntr_val, GENMASK(11, 0));
@@ -1230,8 +995,14 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, timer);
 
+	ret = ptp_qcom_fusa_tsc_init(pdev);
+	if (ret && ret != -ENODEV)
+		goto out;
+
 	return 0;
 out:
+	if (!IS_ERR_OR_NULL(timer->ptp_clock))
+		ptp_clock_unregister(timer->ptp_clock);
 	timer->ptp_clock = NULL;
 	return ret;
 }
