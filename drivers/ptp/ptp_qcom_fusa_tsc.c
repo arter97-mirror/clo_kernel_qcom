@@ -9,6 +9,32 @@
 
 #include "ptp_qcom_tsc.h"
 
+struct tsc_fault_uevent {
+	struct work_struct work;
+	struct device *dev;
+	u32 fault;
+};
+
+static void tsc_uevent_work_fn(struct work_struct *w)
+{
+	struct tsc_fault_uevent *uw = container_of(w, struct tsc_fault_uevent, work);
+	u32 fault = uw->fault;
+	char fault_str[32];
+	char *envp[2];
+	int ret;
+
+	if (!fault)
+		return;
+
+	scnprintf(fault_str, sizeof(fault_str), "TSCSS_FAULT=0x%08x", fault);
+	envp[0] = fault_str;
+	envp[1] = NULL;
+
+	ret = kobject_uevent_env(&uw->dev->kobj, KOBJ_CHANGE, envp);
+	if (ret)
+		pr_err("Failed to send fault uevent: %d\n", ret);
+}
+
 static void qcom_tsc_clear_lockstep_fault(struct qcom_ptp_tsc *timer)
 {
 	u32 regval;
@@ -34,6 +60,15 @@ static void qcom_tsc_clear_timer_fault(struct qcom_ptp_tsc *timer, int idx)
 	cfg &= ~BIT(31);
 	tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG),
 			   cfg, BIT(31));
+}
+
+void qcom_tsc_notify_fault(struct qcom_ptp_tsc *timer, u32 fault)
+{
+	if (!timer->fault_uevent)
+		return;
+
+	timer->fault_uevent->fault = fault;
+	schedule_work(&timer->fault_uevent->work);
 }
 
 static irqreturn_t qcom_fusa_tsc_irq_handler(int irq, void *data)
@@ -114,6 +149,7 @@ static irqreturn_t qcom_fusa_tsc_irq_handler(int irq, void *data)
 
 out:
 	pr_err("FUSA: tsc_fault=0x%08x\n", fault);
+	qcom_tsc_notify_fault(timer, fault);
 
 	return IRQ_HANDLED;
 }
@@ -189,12 +225,38 @@ int ptp_qcom_fusa_tsc_init(struct platform_device *tsc_pdev)
 		return irq;
 	}
 
+	timer->fault_uevent = devm_kzalloc(&tsc_pdev->dev, sizeof(*timer->fault_uevent),
+					   GFP_KERNEL);
+	if (!timer->fault_uevent)
+		return -ENOMEM;
+
+	INIT_WORK(&timer->fault_uevent->work, tsc_uevent_work_fn);
+	timer->fault_uevent->dev = &tsc_pdev->dev;
+
 	ret = devm_request_irq(&tsc_pdev->dev, irq, qcom_fusa_tsc_irq_handler,
 			       IRQF_TRIGGER_RISING, "tscss_fusa_irq", timer);
 	if (ret) {
 		dev_err(&tsc_pdev->dev, "Failed to request FUSA IRQ: %d\n", ret);
-		return ret;
+		goto out;
 	}
+	timer->fusa_irq = irq;
 
 	return 0;
+
+out:
+	if (timer->fault_uevent)
+		cancel_work_sync(&timer->fault_uevent->work);
+
+	return ret;
+}
+
+void ptp_qcom_fusa_tsc_exit(struct platform_device *tsc_pdev)
+{
+	struct qcom_ptp_tsc *timer = platform_get_drvdata(tsc_pdev);
+
+	if (timer->fusa_irq > 0)
+		disable_irq(timer->fusa_irq);
+
+	if (timer->fault_uevent)
+		cancel_work_sync(&timer->fault_uevent->work);
 }

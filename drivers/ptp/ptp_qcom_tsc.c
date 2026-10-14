@@ -750,6 +750,8 @@ static int qcom_ptp_tsc_remove(struct platform_device *pdev)
 {
 	struct qcom_ptp_tsc *timer = platform_get_drvdata(pdev);
 
+	ptp_qcom_fusa_tsc_exit(pdev);
+
 	if (timer->ptp_clock) {
 		if (timer->mux_addr)
 			device_remove_file(&pdev->dev, &dev_attr_tsc_src_ctrl);
