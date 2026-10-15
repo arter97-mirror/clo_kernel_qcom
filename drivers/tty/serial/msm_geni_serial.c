@@ -4510,6 +4510,22 @@ static void msm_geni_serial_handle_isr(struct uart_port *uport,
 		} else {
 			UART_LOG_DBG(msm_port->ipc_log_irqstatus, uport->dev,
 				     "Port is closed!\n");
+			/*
+			 * port is closed, but a cancel/abort issued by
+			 * stop_rx_sequencer()/stop_tx_sequencer() may still
+			 * be outstanding. Signal its completion so
+			 * geni_wait_for_cmd_done() does not time out and
+			 * escalate (cancel -> abort -> FSM reset) against an
+			 * already-closed port.
+			 */
+			if (dma_tx_status & (TX_RESET_DONE | TX_GENI_CANCEL_IRQ))
+				m_cmd_done = true;
+			if (m_irq_status & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN))
+				m_cmd_done = true;
+			if (dma_rx_status & (RX_RESET_DONE | RX_GENI_CANCEL_IRQ))
+				s_cmd_done = true;
+			if (s_irq_status & (S_CMD_CANCEL_EN | S_CMD_ABORT_EN))
+				s_cmd_done = true;
 			msm_geni_serial_clear_irqs(uport);
 		}
 	}
@@ -4700,6 +4716,27 @@ static void msm_geni_serial_flush(struct uart_port *uport)
 	msm_geni_serial_stop_tx(uport);
 }
 
+/*
+ * msm_geni_serial_cancel_wakeup_work() - Cancel any in-flight wakeup worker
+ *
+ * @msm_port: pointer to the msm geni serial port
+ *
+ * A wakeup-byte worker may currently be powering the port on and waiting
+ * for wakeup_comp. If shutdown proceeds while that worker still owns an
+ * active RX session, tty is cleared while RX stays armed in hardware, and
+ * the eventual suspend-time RX cancel loses its completion signal
+ * (tty == NULL in the ISR), causing a cancel/abort escalation against an
+ * already-closed port. Cancel it here so RX is quiesced before tty goes
+ * away.
+ *
+ * Return: None
+ */
+static void msm_geni_serial_cancel_wakeup_work(struct msm_geni_serial_port *msm_port)
+{
+	if (msm_port->wakeup_byte && msm_port->wakeup_irq)
+		cancel_delayed_work_sync(&msm_port->wakeup_irq_dwork);
+}
+
 static void msm_geni_serial_shutdown(struct uart_port *uport)
 {
 	struct msm_geni_serial_port *msm_port = GET_DEV_PORT(uport);
@@ -4722,6 +4759,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 		console_stop(uport->cons);
 		disable_irq(uport->irq);
 	} else {
+		msm_geni_serial_cancel_wakeup_work(msm_port);
 		if (!usage_count || !pm_runtime_active(uport->dev)) {
 			msm_geni_serial_power_on(uport);
 			self_vote = true;
