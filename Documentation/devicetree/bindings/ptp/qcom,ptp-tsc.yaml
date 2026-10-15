@@ -21,7 +21,6 @@ properties:
       - "qcom,tsc-v1"
 
   reg:
-    maxItems: 4
     items:
      - description: TSC reg
      - description: TSC Timer reg
@@ -48,47 +47,57 @@ properties:
       - const: etu
 
   interrupts:
-    maxItems: 2
+    maxItems: 1
 
   interrupt-names:
     items:
-      - const: tscss_fusa_irq
       - const: etu_summary_irq
 
   qcom,tsc-nsec-update:
-     description:
-       Indicates the TSC counters have values in nanoseconds, rather than
-       in secs and nanoseconds.
-     type: boolean
+    description:
+      Indicates the TSC counters have values in nanoseconds, rather than
+      in secs and nanoseconds.
+    type: boolean
 
   qcom,tsc-frame-pulse-gen:
-     description:
-       Indicates the TSC supports frame pulse generation which can be used
-       for sensors synchronization.
-     type: boolean
-
-  qcom,tsc-safety:
-     description:
-       Indicates that this TSC instance falls has functional-safety (FuSa)
-       use cases and requires additional safety handling.
-     type: boolean
+    description:
+      Indicates the TSC supports frame pulse generation which can be used
+      for sensors synchronization.
+    type: boolean
 
   qcom,tsc-pipeline-stages:
     description:
       Specifies the number of pipeline stages for this TSC instance.
       If not specified, the default is 24 stages.
-    type: integer
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  tsc-fusa:
+    type: object
+    description: TSC functional safety subnode for FuSa interrupt handling.
+    properties:
+      interrupts:
+        maxItems: 1
+      interrupt-names:
+        items:
+          - const: tscss_fusa_irq
+    required:
+      - interrupts
+      - interrupt-names
+    additionalProperties: false
 
 patternProperties:
-  "^slice[0-9]+$":
+  "^slice@[0-9]+$":
     type: object
     description: ETU slice configuration
     properties:
       qcom,etu-event-sel:
+        description: ETU event selection index for this slice.
         $ref: /schemas/types.yaml#/definitions/uint32
       qcom,etu-slice:
+        description: ETU slice number.
         $ref: /schemas/types.yaml#/definitions/uint32
       qcom,etu-event-name:
+        description: ETU event name string for this slice.
         $ref: /schemas/types.yaml#/definitions/string
     required:
       - qcom,etu-event-sel
@@ -107,6 +116,8 @@ additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
     tsc: tsc@1c80000 {
       compatible = "qcom,tsc";
       reg = <0x0 0x01c80000 0x0 0x2000>,
@@ -115,12 +126,17 @@ examples:
             <0x0 0x01f9e100 0x0 0x4>;
       reg-names = "tsc", "timer", "etu", "tsc_src_sel";
       clocks = <&tscss_ahb_clock>,
-	       <&tscss_cntr_clock>,
-	       <&tscss_cntr_clock>;
+               <&tscss_cntr_clock>,
+               <&tscss_cntr_clock>;
       clock-names = "cfg_ahb",
-		    "cntr",
+                    "cntr",
                     "etu";
       qcom,tsc-nsec-update;
+
+      tsc-fusa {
+        interrupts = <GIC_SPI 290 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-names = "tscss_fusa_irq";
+      };
 
       slice@1 {
          qcom,etu-event-sel = <1>;
