@@ -382,28 +382,25 @@ static int qcom_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 			ptp_clock_info);
-	long ppm = scaled_ppm_to_ppb(scaled_ppm)/1000;
+	long ppb = scaled_ppm_to_ppb(scaled_ppm);
 	bool neg_adj = false;
 	u32 subperiod;
 	int ret;
 
-	if (ppm == 0)
+	if (ppb == 0)
 		return 0;
 
-	if (ppm < 0) {
+	if (ppb < 0) {
 		neg_adj = true;
-		ppm = -ppm;
+		ppb = -ppb;
 	}
 
 	/*
-	 * ppm is the no. of cycles drifting per 1000000 cycles
-	 * One cycle drift happens every N cycles
-	 * N is calculated as N = 1 cycle * 1000000 / ppm
-	 * So for every N cycles, 1 cycle correction should be applied,
-	 * which is the subperiod.
+	 * ppb is the frequency drift in parts-per-billion. subperiod is the
+	 * interval (in cycles) at which a 1-cycle drift correction is applied.
 	 */
-	subperiod = TSCSS_DRIFT_CORR_PPM / ppm;
-	subperiod = (subperiod < TSCSS_MIN_SUBPERIOD) ? TSCSS_MIN_SUBPERIOD : subperiod;
+	subperiod = NSEC_PER_SEC / ppb;
+	subperiod = clamp_val(subperiod, TSCSS_MIN_SUBPERIOD, DRIFT_SUBPERIOD_MASK);
 
 	mutex_lock(&timer->reg_lock);
 	ret = qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
