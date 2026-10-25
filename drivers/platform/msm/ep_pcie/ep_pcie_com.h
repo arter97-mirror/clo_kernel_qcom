@@ -578,6 +578,7 @@ struct ep_pcie_dev_t {
 	enum ep_pcie_link_status     link_status;
 	bool                         power_on;
 	bool                         l23_ready;
+	bool                         l23_acked;
 	bool                         l1ss_enabled;
 	bool                         no_notify;
 	bool                         client_ready;

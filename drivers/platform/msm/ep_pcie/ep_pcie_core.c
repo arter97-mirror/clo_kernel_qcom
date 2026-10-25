@@ -2298,6 +2298,7 @@ int ep_pcie_core_enable_endpoint(enum ep_pcie_options opt)
 				ep_pcie_core_init(dev, true);
 				dev->link_status = EP_PCIE_LINK_UP;
 				dev->l23_ready = false;
+				dev->l23_acked = false;
 
 				/* enable pipe clock for early link init case*/
 				ret = ep_pcie_pipe_clk_init(dev);
@@ -2461,6 +2462,7 @@ trainlink:
 	} else {
 		dev->link_status = EP_PCIE_LINK_UP;
 		dev->l23_ready = false;
+		dev->l23_acked = false;
 
 		linkup_ts = LINK_UP_TIMEOUT_US_MIN * retries / 1000;
 		EP_PCIE_INFO(dev,
@@ -2662,6 +2664,14 @@ int ep_pcie_core_disable_endpoint(void)
 	if (atomic_read(&dev->host_wake_pending)) {
 		EP_PCIE_DBG(dev, "PCIe V%d: wake pending, init wakeup\n",
 			dev->rev);
+		/*
+		 * Clear the pending flag first, otherwise the request is
+		 * rejected by the already-pending check in
+		 * ep_pcie_core_wakeup_host_internal() and WAKE# is never
+		 * toggled. PERST# is asserted at this point, so the wake is
+		 * re-driven over the out-of-band WAKE# GPIO.
+		 */
+		atomic_set(&dev->host_wake_pending, 0);
 		ep_pcie_core_wakeup_host_internal(EP_PCIE_EVENT_PM_D3_COLD);
 	}
 
@@ -2790,6 +2800,7 @@ static irqreturn_t ep_pcie_handle_linkup_irq(int irq, void *data)
 		dev->rev, dev->linkup_counter);
 
 	dev->link_status = EP_PCIE_LINK_UP;
+	dev->l23_acked = false;
 
 	return IRQ_HANDLED;
 }
@@ -2821,6 +2832,13 @@ static irqreturn_t ep_pcie_handle_pm_turnoff_irq(int irq, void *data)
 	EP_PCIE_DBG2(dev, "PCIe V%d: Put the link into L23\n",	dev->rev);
 	ep_pcie_write_mask(dev->parf + PCIE20_PARF_PM_CTRL, 0, BIT(2));
 	dev->link_status = EP_PCIE_LINK_IN_L23READY;
+	/*
+	 * PM_Enter_L23 has been acked, so the link is committed to L2/L3 and
+	 * the host has shut down inband PME delivery. Record this separately
+	 * from link_status, which can be overwritten by a subsequent linkup
+	 * IRQ, so that the wake path can no longer issue an inband PME.
+	 */
+	dev->l23_acked = true;
 
 	return IRQ_HANDLED;
 }
@@ -2861,6 +2879,7 @@ static irqreturn_t ep_pcie_handle_dstate_change_irq(int irq, void *data)
 
 	} else if (dstate == 0) {
 		dev->l23_ready = false;
+		dev->l23_acked = false;
 		dev->d0_counter++;
 
 		atomic_set(&dev->host_wake_pending, 0);
@@ -4035,12 +4054,25 @@ static int ep_pcie_core_wakeup_host_internal(enum ep_pcie_event event)
 		/*D3 cold handling*/
 		ep_pcie_core_toggle_wake_gpio(true);
 		atomic_set(&dev->host_wake_pending, 1);
-	} else if (dev->l23_ready) {
+	} else if (dev->l23_ready && !dev->l23_acked) {
 		EP_PCIE_DBG(dev,
 			"PCIe V%d: request to assert WAKE# when in D3hot\n",
 			dev->rev);
 		/*D3 hot handling*/
 		ep_pcie_core_issue_inband_pme();
+		atomic_set(&dev->host_wake_pending, 1);
+	} else if (dev->l23_ready) {
+		/*
+		 * D3hot, but PM_Enter_L23 has already been acked. An inband PME
+		 * now would race the L2/L3 entry and can bring the link down,
+		 * and WAKE# cannot be used yet since PERST# is still
+		 * de-asserted. Only record the request; the pending wake is
+		 * re-driven over WAKE# from the D3cold path once PERST# is
+		 * asserted.
+		 */
+		EP_PCIE_DBG(dev,
+			"PCIe V%d: L23 already acked; defer wake until PERST# assertion\n",
+			dev->rev);
 		atomic_set(&dev->host_wake_pending, 1);
 	} else {
 		/*D0 handling*/
@@ -4124,7 +4156,8 @@ static int ep_pcie_core_panic_reboot_callback(struct notifier_block *nb,
 
 	/* If the device is in D3hot state, bring it to D0 */
 	spin_lock_irqsave(&dev->isr_lock, irqsave_flags);
-	if (dev->l23_ready && atomic_read(&dev->perst_deast)) {
+	if (dev->l23_ready && !dev->l23_acked &&
+			atomic_read(&dev->perst_deast)) {
 
 		EP_PCIE_INFO(dev,
 			"PCIe V%d got %s notification while in D3hot\n",
