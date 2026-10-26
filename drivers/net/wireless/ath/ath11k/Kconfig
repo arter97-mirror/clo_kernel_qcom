@@ -15,6 +15,8 @@ config ATH11K_AHB
 	tristate "Atheros ath11k AHB support"
 	depends on ATH11K
 	depends on REMOTEPROC
+	select QRTR
+	select QRTR_SMD
 	help
 	  This module adds support for AHB bus
 
