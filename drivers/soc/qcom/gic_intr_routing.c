@@ -521,8 +521,7 @@ static void trace_gic_v3_set_affinity(void *unused, struct irq_data *d,
 	cpumask_or(&all_cpus, &gic_routing_data.gic_routing_class0_cpus,
 			      &gic_routing_data.gic_routing_class1_cpus);
 
-	if (!cpumask_subset(cpu_affinity, &gic_routing_data.gic_routing_class0_cpus) &&
-	    !cpumask_equal(&gic_routing_data.gic_routing_class0_cpus, cpu_affinity) &&
+	if (!cpumask_intersects(cpu_affinity, &gic_routing_data.gic_routing_class0_cpus) &&
 	    !cpumask_equal(&gic_routing_data.gic_routing_class1_cpus, cpu_affinity) &&
 	    !cpumask_equal(&all_cpus, cpu_affinity)) {
 		pr_debug("irq: %lu has subset affinity, skip class setting\n", d->hwirq);
@@ -532,10 +531,10 @@ static void trace_gic_v3_set_affinity(void *unused, struct irq_data *d,
 	if (cpumask_any_and(cpu_affinity, cpu_online_mask) >= nr_cpu_ids)
 		cpu_affinity = cpu_online_mask;
 
-	if (cpumask_subset(cpu_affinity,
+	if (cpumask_intersects(cpu_affinity,
 	    &gic_routing_data.gic_routing_class0_cpus)) {
 		is_class0 = true;
-	} else if (cpumask_subset(cpu_affinity,
+	} else if (cpumask_intersects(cpu_affinity,
 	    &gic_routing_data.gic_routing_class1_cpus)) {
 		is_class1 = true;
 	} else {
