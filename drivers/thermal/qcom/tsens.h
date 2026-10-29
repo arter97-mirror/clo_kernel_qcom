@@ -32,6 +32,7 @@
 #define TSENS_ELEVATE_CPU_DELTA	5000
 
 #define MAX_SENSORS 16
+#define MAX_READ_RETRY 3
 
 #include <linux/interrupt.h>
 #include <linux/thermal.h>
