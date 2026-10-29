@@ -239,6 +239,7 @@ glymur_perf_config = {
     "CONFIG_RPMSG_QCOM_GLINK": "m",
     "CONFIG_RPMSG_QCOM_GLINK_SMEM": "m",
     "CONFIG_RTC_DRV_PM8XXX": "m",
+    "CONFIG_RTC_QTI_GLINK": "m",
     "CONFIG_SCHED_WALT": "m",
     "CONFIG_SCHED_WALT_NR_CPUS": "12",
     "CONFIG_SCSI_UFS_CRYPTO_QTI": "m",
