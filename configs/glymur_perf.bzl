@@ -267,5 +267,7 @@ glymur_perf_config = {
     "CONFIG_USB_DWC2_PERIPHERAL": "n",
     "CONFIG_USB_DWC2_TRACK_MISSED_SOFS": "n",
     "CONFIG_USB_DWC3_MSM": "m",
+    "CONFIG_USB_DWC3_QCOM": "n",
+    "CONFIG_USB_DWC3_QCOM_MP": "m",
     "CONFIG_USB_F_QDSS": "m",
 }

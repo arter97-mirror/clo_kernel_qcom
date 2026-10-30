@@ -49,6 +49,7 @@ phy-qcom-m31-eusb2.ko
 phy-qcom-qmp-usb.ko
 phy-qcom-qmp-combo.ko
 dwc3-msm.ko
+dwc3-qcom-mp.ko
 pci-msm-drv.ko
 spmi-pmic-arb.ko
 regmap-spmi.ko
