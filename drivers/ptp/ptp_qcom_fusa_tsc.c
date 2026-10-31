@@ -33,6 +33,9 @@ static void tsc_uevent_work_fn(struct work_struct *w)
 	ret = kobject_uevent_env(&uw->dev->kobj, KOBJ_CHANGE, envp);
 	if (ret)
 		pr_err("Failed to send fault uevent: %d\n", ret);
+
+	pr_err("fatal FUSA fault - releasing TSC driver\n");
+	device_release_driver(uw->dev);
 }
 
 static void qcom_tsc_clear_lockstep_fault(struct qcom_ptp_tsc *timer)
@@ -41,10 +44,10 @@ static void qcom_tsc_clear_lockstep_fault(struct qcom_ptp_tsc *timer)
 
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
 	regval |= BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
 
 	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
 }
 
 static void qcom_tsc_clear_timer_fault(struct qcom_ptp_tsc *timer, int idx)
@@ -54,12 +57,12 @@ static void qcom_tsc_clear_timer_fault(struct qcom_ptp_tsc *timer, int idx)
 	cfg = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG));
 
 	cfg |= BIT(31);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG),
-			   cfg, BIT(31));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx,
+			   TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
 
 	cfg &= ~BIT(31);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG),
-			   cfg, BIT(31));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx,
+			   TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
 }
 
 void qcom_tsc_notify_fault(struct qcom_ptp_tsc *timer, u32 fault)
@@ -149,6 +152,7 @@ static irqreturn_t qcom_fusa_tsc_irq_handler(int irq, void *data)
 
 out:
 	pr_err("FUSA: tsc_fault=0x%08x\n", fault);
+
 	qcom_tsc_notify_fault(timer, fault);
 
 	return IRQ_HANDLED;
@@ -161,7 +165,7 @@ static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
 	/* Disable the TSC counter. */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
 
 	/* Initiate the counter with known value.(0x11111111) */
 	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
@@ -171,7 +175,8 @@ static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval &= ~(GENMASK(11, 8));
 	regval |= (0x1 << 8);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, GENMASK(11, 8));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval,
+			   GENMASK(11, 8));
 
 	/* Write the STEP_INCR once. */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
@@ -257,6 +262,6 @@ void ptp_qcom_fusa_tsc_exit(struct platform_device *tsc_pdev)
 	if (timer->fusa_irq > 0)
 		disable_irq(timer->fusa_irq);
 
-	if (timer->fault_uevent)
+	if (timer->fault_uevent && current_work() != &timer->fault_uevent->work)
 		cancel_work_sync(&timer->fault_uevent->work);
 }

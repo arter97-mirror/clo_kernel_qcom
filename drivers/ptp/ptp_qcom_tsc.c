@@ -11,7 +11,7 @@
 #include "ptp_qcom_tsc.h"
 
 /* Write and readback safety critical registers */
-void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask)
+void tsc_write_readback(struct qcom_ptp_tsc *timer, void __iomem *address, u32 regval, u32 rb_mask)
 {
 	int retries = TSC_WRITE_READBACK_RETRIES;
 	u32 readback;
@@ -28,7 +28,8 @@ void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask)
 	}
 
 	pr_err("TSC Readback failed : expected = 0x%x, actual = 0x%x\n",
-		regval, readl_relaxed(address));
+		regval, readback);
+	qcom_tsc_notify_fault(timer, TSC_FAULT_READBACK_FAIL);
 }
 
 static void tsc_preload_poll(struct work_struct *work)
@@ -41,7 +42,8 @@ static void tsc_preload_poll(struct work_struct *work)
 	/* Check for the HW_PRELOAD_STATUS and disable HW_PRELOAD */
 	if (!(regval & BIT(14))) {
 		regval &= ~BIT(2);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
+		tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval,
+				   BIT(2));
 		pr_info("TSC CNTCR: 0x%x HW_PRELOAD is disabled\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR));
 		return;
@@ -95,7 +97,7 @@ static void qcom_ptp_enable_tsc_hw_preload(struct qcom_ptp_tsc *timer, struct ti
 	/* Enable HW_PRELOAD */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval |= BIT(2);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
 
 	/* Program PRELOAD registers */
 	writel_relaxed(ts.tv_sec, timer->baseaddr + TSCSS_TSC_HW_PRELOAD_VAL_HI);
@@ -149,7 +151,7 @@ static int qcom_ptp_update_tsc_cntr(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval |= BIT(0);
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
 
 	return 0;
 }
@@ -188,7 +190,7 @@ static void qcom_ptp_set_drift_enable(struct qcom_ptp_tsc *timer, u32 cmd, bool 
 {
 	cmd = enable ? (cmd | DRIFT_EN) : (cmd & ~DRIFT_EN);
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, DRIFT_EN);
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, DRIFT_EN);
 }
 
 static int qcom_ptp_disable_drift_corr(struct qcom_ptp_tsc *timer, u32 cmd)
@@ -210,10 +212,10 @@ static void qcom_ptp_program_drift_corr(struct qcom_ptp_tsc *timer, u32 duration
 {
 	duration = neg_adj ? (duration & ~DRIFT_IS_JUMP) : (duration | DRIFT_IS_JUMP);
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, duration,
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, duration,
 			   DRIFT_IS_JUMP);
 	writel_relaxed(INCR_VAL, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_INCR_VAL);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
 			   DRIFT_SUBPERIOD_MASK);
 }
 
@@ -230,8 +232,8 @@ static int qcom_ptp_enable_drift_corr(struct qcom_ptp_tsc *timer, bool neg_adj, 
 	 * JUMP_SWALLOW and INCR_VAL may only be changed while it is inactive.
 	 */
 	if ((cmd & DRIFT_STATUS) && qcom_ptp_drift_type_matches(duration, neg_adj)) {
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
-				   DRIFT_SUBPERIOD_MASK);
+		tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2,
+				   subperiod, DRIFT_SUBPERIOD_MASK);
 		return 0;
 	}
 
@@ -424,7 +426,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	regval &= ~BIT(17);
 	regval &= ~BIT(16);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
 				TSCSS_TSC_SLICE_ETU_CFG), regval, GENMASK(17, 16));
 
 	/* FIFO CLR */
@@ -434,7 +436,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	/* Enable GCTR_TS_EN & TSCTR_TS_EN*/
 	regval |= BIT(16) | BIT(17);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
 				 TSCSS_TSC_SLICE_ETU_CFG), regval, GENMASK(17, 16));
 }
 
@@ -487,8 +489,8 @@ static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG));
 	regval |= (timer->etu_slice[slice].extts_event_sel << 4) & GENMASK(9, 4);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG), regval,
-			GENMASK(9, 4));
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG),
+			   regval, GENMASK(9, 4));
 
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG));
 
@@ -499,8 +501,8 @@ static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 
 	/* Enable rising edge config */
 	regval |= BIT(0);
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG), regval,
-			BIT(0));
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG),
+			   regval, BIT(0));
 
 	/* Enable SW trigger for slice with event_sel as 0.*/
 	if (timer->etu_slice[slice].extts_event_sel == 0)
@@ -522,7 +524,7 @@ static void qcom_tsc_set_timer_phase(struct qcom_ptp_tsc *timer,
 
 	regval = rq->perout.phase.sec * NSEC + rq->perout.phase.nsec;
 	do_div(regval, TSCSS_RESOLUTION);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_PHASE_OFFSET), regval, GENMASK(31, 0));
 }
 
@@ -535,7 +537,8 @@ static void qcom_tsc_disable_timer(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base, index,
 				TSCSS_TSC_TIMER_CFG));
 	regval &= ~BIT(0);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, index, TSCSS_TSC_TIMER_CFG), regval, BIT(0));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, index, TSCSS_TSC_TIMER_CFG), regval,
+			   BIT(0));
 
 	pr_debug("Frame pulse generation for timer%d disabled\n", index);
 }
@@ -561,7 +564,7 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 
 	/* Configure the delay between 2 frame pulses */
 	regval = rq->perout.period.sec * NSEC + rq->perout.period.nsec;
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_TSC_SOF_PERIOD), regval, GENMASK(31, 0));
 
 	/* Fractional frame rate */
@@ -575,7 +578,7 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 	if (rq->perout.flags & PTP_PEROUT_DUTY_CYCLE) {
 		regval = rq->perout.on.sec * NSEC + rq->perout.on.nsec;
 		do_div(regval, TSCSS_RESOLUTION);
-		tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+		tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_PULSE_WIDTH_REG), regval, GENMASK(31, 0));
 	}
 
@@ -583,14 +586,14 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base,
 				rq->perout.index, TSCSS_TSC_TIMER_CFG));
 	regval |= BIT(2);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 			TSCSS_TSC_TIMER_CFG), regval, BIT(2));
 
 	/* Enable the timer */
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base,
 				rq->perout.index, TSCSS_TSC_TIMER_CFG));
 	regval |= BIT(0);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 			TSCSS_TSC_TIMER_CFG), regval, BIT(0));
 
 	mutex_lock(&timer->reg_lock);
@@ -990,7 +993,8 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 		cntr_val = 0x1CC;
 	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, cntr_val, GENMASK(11, 0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, cntr_val,
+			   GENMASK(11, 0));
 
 	pr_info("TSC CNTR 0x%x tsc-nsec-update %d tsc-hw-preload %d\n",
 		readl_relaxed(timer->baseaddr), timer->tsc_nsec_update, timer->tsc_hw_preload);
