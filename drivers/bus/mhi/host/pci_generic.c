@@ -700,28 +700,6 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
-/* Prepare and power up the MHI controller; unprepares on power-up failure */
-static int mhi_pci_power_up(struct mhi_controller *mhi_cntrl)
-{
-	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
-	int err;
-
-	err = mhi_prepare_for_power_up(mhi_cntrl);
-	if (err) {
-		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
-		return err;
-	}
-
-	err = mhi_sync_power_up(mhi_cntrl);
-	if (err) {
-		dev_err(&pdev->dev, "failed to power up MHI controller\n");
-		mhi_unprepare_after_power_down(mhi_cntrl);
-		return err;
-	}
-
-	return 0;
-}
-
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -748,9 +726,17 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!mhi_pci_is_alive(mhi_cntrl))
 		goto err_try_reset;
 
-	err = mhi_pci_power_up(mhi_cntrl);
-	if (err)
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
 		goto err_try_reset;
+	}
+
+	err = mhi_sync_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to power up MHI controller\n");
+		goto err_unprepare;
+	}
 
 	dev_dbg(&pdev->dev, "Recovery completed\n");
 
@@ -758,6 +744,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	mhi_pci_health_timer_rearm(mhi_pdev, HEALTH_CHECK_PERIOD);
 	return;
 
+err_unprepare:
+	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
 	if (pci_reset_function(pdev))
 		dev_err(&pdev->dev, "Recovery failed\n");
@@ -865,9 +853,17 @@ static int mhi_pci_register_and_start(struct mhi_pci_device *mhi_pdev,
 	set_bit(MHI_PCI_DEV_REGISTERED, &mhi_pdev->status);
 
 	/* MHI bus does not power up the controller by default */
-	err = mhi_pci_power_up(mhi_cntrl);
-	if (err)
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
 		goto err_unregister;
+	}
+
+	err = mhi_async_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to power up MHI controller\n");
+		goto err_unprepare;
+	}
 
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 
@@ -876,6 +872,8 @@ static int mhi_pci_register_and_start(struct mhi_pci_device *mhi_pdev,
 
 	return 0;
 
+err_unprepare:
+	mhi_unprepare_after_power_down(mhi_cntrl);
 err_unregister:
 	mhi_unregister_controller(mhi_cntrl);
 	return err;
@@ -1045,9 +1043,18 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
 		goto out_resettable;
 	}
 
-	err = mhi_pci_power_up(mhi_cntrl);
-	if (err)
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
 		goto out_resettable;
+	}
+
+	err = mhi_sync_power_up(mhi_cntrl);
+	if (err) {
+		dev_err(&pdev->dev, "failed to power up MHI controller\n");
+		mhi_unprepare_after_power_down(mhi_cntrl);
+		goto out_resettable;
+	}
 
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 	dev_dbg(&pdev->dev, "reset recovery completed\n");
