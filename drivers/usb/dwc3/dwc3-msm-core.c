@@ -7260,6 +7260,11 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		set_bit(WAIT_FOR_LPM, &mdwc->inputs);
 
 		pm_runtime_put_sync_suspend(&mdwc->dwc3->dev);
+		ret = pm_runtime_suspend(mdwc->dev);
+		if (ret < 0) {
+			dev_dbg(mdwc->dev, "Forced suspend failed, going back to autosuspend.\n");
+			pm_request_autosuspend(mdwc->dev);
+		}
 		dbg_event(0xFF, "StopHost psync",
 			atomic_read(&mdwc->dev->power.usage_count));
 
