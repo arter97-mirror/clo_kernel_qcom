@@ -725,7 +725,7 @@ static bool validate_message(struct battery_chg_dev *bcdev,
 	return true;
 }
 
-static void handle_battery_info(struct battery_chg_dev *bcdev, void *data,
+static bool handle_battery_info(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
 	struct battery_information_resp_msg *info_msg = data;
@@ -733,15 +733,17 @@ static void handle_battery_info(struct battery_chg_dev *bcdev, void *data,
 
 	if (len != sizeof(*info_msg)) {
 		pr_err("Incorrect response length %zu for BC_BATTERY_INFORMATION_GET\n", len);
-		return;
+		return false;
 	}
 
 	if (!pst->manufacturer) {
 		pr_err("manufacturer buffer not allocated\n");
-		return;
+		return false;
 	}
 
 	strscpy(pst->manufacturer, info_msg->oem_info, MAX_STR_LEN);
+
+	return true;
 }
 
 #define MODEL_DEBUG_BOARD	"Debug_Board"
@@ -759,8 +761,8 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 
 	switch (resp_msg->hdr.opcode) {
 	case BC_BATTERY_INFORMATION_GET:
-		handle_battery_info(bcdev, data, len);
-		ack_set = true;
+		if (handle_battery_info(bcdev, data, len))
+			ack_set = true;
 		break;
 	case BC_BATTERY_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
