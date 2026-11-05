@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2010-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/delay.h>
@@ -47,11 +47,36 @@
 #define GPIO_NO_WAKE_IRQ	~0U
 #define MPM_NO_PARENT_IRQ	~0U
 
-#define MPM_CNTCVAL_LO	0x30
-#define MPM_CNTCVAL_HI	0x34
-#define MPM_CNTV_CTL	0x3c
-
 #define MPM_ARCH_TIMER_CTRL_ENABLE		(1 << 0)
+#define MPM_ARCH_TIMER_CTRL_IMASK		(1 << 1)
+
+/*
+ * Register offsets, within the architected timer frame, of one view
+ * (physical or virtual) of the counter and its compare value.
+ */
+struct mpm_timer_view {
+	u32 cnt_lo;
+	u32 cnt_hi;
+	u32 cval_lo;
+	u32 cval_hi;
+	u32 ctl;
+};
+
+static const struct mpm_timer_view mpm_timer_phys = {
+	.cnt_lo		= 0x00,		/* CNTPCT_LO */
+	.cnt_hi		= 0x04,		/* CNTPCT_HI */
+	.cval_lo	= 0x20,		/* CNTP_CVAL_LO */
+	.cval_hi	= 0x24,		/* CNTP_CVAL_HI */
+	.ctl		= 0x2c,		/* CNTP_CTL */
+};
+
+static const struct mpm_timer_view mpm_timer_virt = {
+	.cnt_lo		= 0x08,		/* CNTVCT_LO */
+	.cnt_hi		= 0x0c,		/* CNTVCT_HI */
+	.cval_lo	= 0x30,		/* CNTV_CVAL_LO */
+	.cval_hi	= 0x34,		/* CNTV_CVAL_HI */
+	.ctl		= 0x3c,		/* CNTV_CTL */
+};
 
 struct msm_mpm_device_data {
 	struct device *dev;
@@ -423,19 +448,63 @@ static inline void msm_mpm_send_interrupt(void)
 	wmb();
 }
 
+#define MPM_TIMER_ARMED(ctrl)	\
+	(((ctrl) & MPM_ARCH_TIMER_CTRL_ENABLE) && !((ctrl) & MPM_ARCH_TIMER_CTRL_IMASK))
+
+static inline u64 msm_mpm_timer_read(u32 lo_off, u32 hi_off)
+{
+	u32 lo, hi, hi2;
+
+	/*
+	 * A counter keeps ticking across the two 32-bit accesses, so re-read
+	 * the upper half to make sure the lower half did not roll over in
+	 * between. A compare value is stable while armed and exits the loop
+	 * on the first pass.
+	 */
+	do {
+		hi = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + hi_off);
+		lo = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + lo_off);
+		hi2 = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + hi_off);
+	} while (hi != hi2);
+
+	return ((u64)hi2 << 32) | lo;
+}
+
 void msm_mpm_timer_write(uint64_t counter)
 {
+	u64 wakeup = counter, timeout = ~0ULL, delta;
 	u32 lo = ~0U, hi = ~0U, ctrl;
 
-	lo = lower_32_bits(counter);
-	hi = upper_32_bits(counter);
+	if (system_state == SYSTEM_SUSPEND)
+		goto exit;
 
-	ctrl = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + MPM_CNTV_CTL);
-	if (ctrl & MPM_ARCH_TIMER_CTRL_ENABLE) {
-		lo = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + MPM_CNTCVAL_LO);
-		hi = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + MPM_CNTCVAL_HI);
+	/*
+	 * Either view of the timer frame may hold the next wakeup, so look
+	 * at both and program whichever expires first.
+	 */
+	ctrl = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + mpm_timer_phys.ctl);
+	if (MPM_TIMER_ARMED(ctrl)) {
+		wakeup = msm_mpm_timer_read(mpm_timer_phys.cval_lo, mpm_timer_phys.cval_hi);
+		timeout = wakeup - msm_mpm_timer_read(mpm_timer_phys.cnt_lo,
+						      mpm_timer_phys.cnt_hi);
 	}
 
+	ctrl = readl_relaxed(msm_mpm_dev_data.timer_frame_reg + mpm_timer_virt.ctl);
+	if (MPM_TIMER_ARMED(ctrl)) {
+		delta = msm_mpm_timer_read(mpm_timer_virt.cval_lo, mpm_timer_virt.cval_hi) -
+			msm_mpm_timer_read(mpm_timer_virt.cnt_lo, mpm_timer_virt.cnt_hi);
+
+		if (delta < timeout) {
+			timeout = delta;
+			wakeup = msm_mpm_timer_read(mpm_timer_phys.cnt_lo,
+						    mpm_timer_phys.cnt_hi) + timeout;
+		}
+	}
+
+	lo = lower_32_bits(wakeup);
+	hi = upper_32_bits(wakeup);
+
+exit:
 	writel_relaxed(lo, msm_mpm_dev_data.mpm_request_reg_base);
 	writel_relaxed(hi, msm_mpm_dev_data.mpm_request_reg_base + 0x4);
 }
