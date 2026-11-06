@@ -6392,10 +6392,28 @@ static int stmmac_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 
 static LIST_HEAD(stmmac_block_cb_list);
 
+/**
+ * stmmac_hw_accessible - check whether MAC/MTL/DMA registers may be touched
+ * @priv: driver private structure
+ * Description: the register space is clock/power gated while the netdev is
+ * closed (stmmac_release() drops the runtime PM reference) and once
+ * stmmac_suspend() has detached it. A CPU access in that state is a NoC
+ * time-out on ps_eth, which is fatal on this platform.
+ * Must be called with priv->lock held: stmmac_suspend() detaches the netdev
+ * under that lock before the clocks/power domain are gated, so a true result
+ * stays valid until the lock is dropped.
+ */
+bool stmmac_hw_accessible(struct stmmac_priv *priv)
+{
+	return netif_running(priv->dev) && netif_device_present(priv->dev) &&
+	       !test_bit(STMMAC_DOWN, &priv->state);
+}
+
 static int stmmac_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 			   void *type_data)
 {
 	struct stmmac_priv *priv = netdev_priv(ndev);
+	int ret;
 
 	switch (type) {
 	case TC_QUERY_CAPS:
@@ -6406,9 +6424,22 @@ static int stmmac_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 						  stmmac_setup_tc_block_cb,
 						  priv, priv, true);
 	case TC_SETUP_QDISC_CBS:
-		return stmmac_tc_setup_cbs(priv, priv, type_data);
+		/* tc_setup_cbs() only touches registers if the hardware is
+		 * accessible; otherwise it updates the cached queue config,
+		 * which stmmac_hw_setup() programs on the next open/resume.
+		 */
+		mutex_lock(&priv->lock);
+		ret = stmmac_tc_setup_cbs(priv, priv, type_data);
+		mutex_unlock(&priv->lock);
+		return ret;
 	case TC_SETUP_QDISC_TAPRIO:
-		return stmmac_tc_setup_taprio(priv, priv, type_data);
+		mutex_lock(&priv->lock);
+		if (!stmmac_hw_accessible(priv))
+			ret = -ENETDOWN;
+		else
+			ret = stmmac_tc_setup_taprio(priv, priv, type_data);
+		mutex_unlock(&priv->lock);
+		return ret;
 	case TC_SETUP_QDISC_ETF:
 		return stmmac_tc_setup_etf(priv, priv, type_data);
 	default:
