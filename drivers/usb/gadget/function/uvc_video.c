@@ -416,13 +416,13 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 
 	spin_unlock_irqrestore(&video->req_lock, flags);
 
-	kthread_queue_work(video->kworker, &video->hw_submit);
+	if (!video->max_payload_size)
+		kthread_queue_work(video->kworker, &video->hw_submit);
 }
 
 static void uvcg_video_hw_submit(struct kthread_work *work)
 {
 	struct uvc_video *video = container_of(work, struct uvc_video, hw_submit);
-	bool is_bulk = video->max_payload_size;
 	unsigned long flags;
 	struct usb_request *req;
 	int ret = 0;
@@ -462,7 +462,7 @@ static void uvcg_video_hw_submit(struct kthread_work *work)
 		 * only happen on one thread - the async_wq for bulk endpoints
 		 * and this thread for isoc endpoints.
 		 */
-		ret = uvcg_video_usb_req_queue(video, req, !is_bulk);
+		ret = uvcg_video_usb_req_queue(video, req, true);
 		if (ret < 0) {
 			/*
 			 * Endpoint error, but the stream is still enabled.
@@ -794,7 +794,8 @@ int uvcg_video_enable(struct uvc_video *video)
 
 	atomic_set(&video->queued, 0);
 
-	kthread_queue_work(video->kworker, &video->hw_submit);
+	if (!video->max_payload_size)
+		kthread_queue_work(video->kworker, &video->hw_submit);
 	queue_work(video->async_wq, &video->pump);
 
 	return ret;
