@@ -376,7 +376,7 @@ bool disable_napi_thread;
 module_param(disable_napi_thread, bool, 0644);
 MODULE_PARM_DESC(disable_napi_thread, "Enable/disable napi thread");
 
-bool disable_split_hdr;
+bool disable_split_hdr = true;
 module_param(disable_split_hdr, bool, 0644);
 MODULE_PARM_DESC(disable_split_hdr, "Enable/disable sph dynamically");
 
