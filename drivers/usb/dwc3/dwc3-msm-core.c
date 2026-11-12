@@ -8073,7 +8073,8 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		 * as the notify_disconnect() callback to the QMP
 		 * PHY will power down the PIPE clock.
 		 */
-		dwc3_msm_switch_utmi(mdwc, true);
+		if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER)
+			dwc3_msm_switch_utmi(mdwc, true);
 		if (dwc3_msm_check_usbphy_flags(mdwc->ss_phy, PHY_HOST_MODE)) {
 			usb_phy_notify_disconnect(mdwc->ss_phy,
 					USB_SPEED_SUPER);
@@ -8086,7 +8087,9 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		if (dwc->dr_mode == USB_DR_MODE_OTG)
 			flush_work(&dwc->drd_work);
 
-		dwc3_msm_switch_utmi(mdwc, false);
+		if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER)
+			dwc3_msm_switch_utmi(mdwc, false);
+
 		dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, PHY_HOST_MODE);
 		usb_unregister_notify(&mdwc->host_nb);
 
