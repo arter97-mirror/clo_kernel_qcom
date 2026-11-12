@@ -307,7 +307,8 @@ static int uvcg_video_usb_req_queue(struct uvc_video *video,
 		 *   indicated by video->uvc_num_requests), as a trade-off
 		 *   between latency and interrupt load.
 		 */
-		if (list_empty(&video->req_free) || ureq->last_buf ||
+		if ((is_bulk && req->zero) ||
+			list_empty(&video->req_free) || ureq->last_buf ||
 			!(video->req_int_count %
 			min(DIV_ROUND_UP(video->uvc_num_requests, 4), UVCG_REQ_MAX_INT_COUNT))) {
 			video->req_int_count = 0;
@@ -360,7 +361,8 @@ uvc_video_complete(struct usb_ep *ep, struct usb_request *req)
 
 	case -EXDEV:
 		uvcg_dbg(&video->uvc->func, "VS request missed xfer.\n");
-		queue->flags |= UVC_QUEUE_DROP_INCOMPLETE;
+		if (req->length != 0)
+			queue->flags |= UVC_QUEUE_DROP_INCOMPLETE;
 		break;
 
 	case -ESHUTDOWN:	/* disconnect from host. */
