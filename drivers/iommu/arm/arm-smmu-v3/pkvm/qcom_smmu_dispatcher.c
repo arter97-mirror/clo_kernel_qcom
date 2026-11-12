@@ -225,12 +225,30 @@ static int qcom_smmu_nesting_alloc_domain(struct kvm_hyp_iommu_domain *domain, i
 	guest_domain->domain = domain;
 	guest_domain->iommu = NULL;
 	guest_domain->cb_idx = -1;
+	guest_domain->vmid = 0;
 	guest_domain->pgtable = NULL;
 	hyp_spin_lock_init(&guest_domain->pgt_lock);
 
 	domain->priv = guest_domain;
 
 	return 0;
+}
+
+static int
+qcom_smmu_nesting_free_domain_resources(struct kvm_hyp_iommu_domain *domain)
+{
+	int i, ret = -ENODEV;
+
+	for (i = 0; i < num_registered_drivers; i++) {
+		if (!registered_drivers[i]->callbacks->free_domain_resources)
+			continue;
+
+		ret = registered_drivers[i]->callbacks->free_domain_resources(domain);
+
+		if (ret != -ENODEV)
+			return ret;
+	}
+	return ret;
 }
 
 static void qcom_smmu_nesting_free_domain(struct kvm_hyp_iommu_domain *domain)
@@ -240,15 +258,12 @@ static void qcom_smmu_nesting_free_domain(struct kvm_hyp_iommu_domain *domain)
 	if (!guest_domain)
 		return;
 
+	if (guest_domain->iommu)
+		qcom_smmu_nesting_free_domain_resources(domain);
+
 	/* Page table is allocated at attach_dev; NULL if never attached. */
 	if (guest_domain->pgtable)
 		kvm_arm_io_pgtable_free(guest_domain->pgtable);
-
-	/*
-	 * TODO: force_free_domain can free a domain with attached devices
-	 * (i.e. no detach_dev). Reclaim the guest CB/SMR pool slots here when
-	 * guest_domain->iommu != NULL, else a crashing pVM leaks them.
-	 */
 
 	hyp_free(guest_domain);
 	domain->priv = NULL;
@@ -267,6 +282,26 @@ static int qcom_smmu_nesting_detach_dev(struct kvm_hyp_iommu *iommu,
 
 		ret = registered_drivers[i]->callbacks->detach_dev(iommu, domain,
 								   sid, pasid);
+		if (ret != -ENODEV)
+			return ret;
+	}
+
+	return ret;
+}
+
+static int qcom_smmu_nesting_dev_block_dma(struct kvm_hyp_iommu *iommu,
+					   u32 endpoint_id, bool is_host_to_guest)
+{
+	int i, ret = -ENODEV;
+
+	/* Route to the vendor that owns this iommu (returns -ENODEV if not). */
+	for (i = 0; i < num_registered_drivers; i++) {
+		if (!registered_drivers[i]->callbacks->dev_block_dma)
+			continue;
+
+		ret = registered_drivers[i]->callbacks->dev_block_dma(iommu,
+								      endpoint_id,
+								      is_host_to_guest);
 		if (ret != -ENODEV)
 			return ret;
 	}
@@ -486,6 +521,7 @@ struct kvm_iommu_ops qcom_smmu_hyp_nesting_ops = {
 	.dabt_handler                   = qcom_dispatcher_dabt_handler,
 	.attach_dev			= qcom_smmu_nesting_attach_dev,
 	.detach_dev			= qcom_smmu_nesting_detach_dev,
+	.dev_block_dma			= qcom_smmu_nesting_dev_block_dma,
 	.map_pages			= qcom_smmu_nesting_map_pages,
 	.unmap_pages			= qcom_smmu_nesting_unmap_pages,
 	.suspend			= qcom_smmu_nesting_suspend,

@@ -12,6 +12,9 @@ static struct smmu_vendor_data data;
 unsigned long smmu_v2_nested_count;
 struct smmu_v2_nested *smmu_v2_nested_base;
 
+static DEFINE_HYP_SPINLOCK(smmuv2_guest_vmid_lock);
+static unsigned int smmuv2_guest_vmid_owner[ARM_SMMU_VMID_MAX + 1];
+
 #define for_each_smmu(smmu) \
 	for ((smmu) = smmu_v2_nested_base; \
 	     (smmu) != &smmu_v2_nested_base[smmu_v2_nested_count]; \
@@ -33,6 +36,49 @@ static void trace___hyp_printk(u8 fmt_id, u64 a, u64 b, u64 c, u64 d)
 static struct smmu_v2_nested *to_smmu_v2(struct kvm_hyp_iommu *iommu)
 {
 	return container_of(iommu, struct smmu_v2_nested, iommu);
+}
+
+/*
+ * The SMMUv2 VMID namespace is shared across the firmware/TZ/pKVM, so allocate
+ * pVM VMIDs globally to avoid conflicts.
+ */
+static int smmuv2_alloc_guest_vmid(pkvm_handle_t domain_id)
+{
+	unsigned int vmid;
+	int ret = -ENOSPC;
+
+	if (domain_id == ARM_SMMU_GUEST_VMID_INVALID)
+		return -EINVAL;
+
+	hyp_spin_lock(&smmuv2_guest_vmid_lock);
+	for (vmid = ARM_SMMU_VMID_MAX; vmid >= ARM_SMMU_GUEST_VMID_BASE; vmid--) {
+		if (smmuv2_guest_vmid_owner[vmid])
+			continue;
+
+		smmuv2_guest_vmid_owner[vmid] = domain_id;
+		ret = vmid;
+		break;
+	}
+	hyp_spin_unlock(&smmuv2_guest_vmid_lock);
+
+	return ret;
+}
+
+static void smmuv2_free_guest_vmid(pkvm_handle_t domain_id, unsigned int vmid)
+{
+	if (!vmid)
+		return;
+
+	hyp_spin_lock(&smmuv2_guest_vmid_lock);
+	if (vmid < ARM_SMMU_GUEST_VMID_BASE ||
+	    vmid > ARM_SMMU_VMID_MAX ||
+	    smmuv2_guest_vmid_owner[vmid] != domain_id) {
+		hyp_spin_unlock(&smmuv2_guest_vmid_lock);
+		return;
+	}
+
+	smmuv2_guest_vmid_owner[vmid] = ARM_SMMU_GUEST_VMID_INVALID;
+	hyp_spin_unlock(&smmuv2_guest_vmid_lock);
 }
 
 /* Helper functions for register access */
@@ -790,6 +836,107 @@ static const struct iommu_flush_ops arm_smmu_guest_s2_tlb_ops_v2 = {
 };
 
 /* Device attach/detach */
+static bool smmuv2_smr_matches_sid(u32 smr, u32 sid)
+{
+	u32 smr_sid, smr_mask;
+
+	smr_sid = smr & (ARM_SMMU_SMR_ID & ~ARM_SMMU_SMR_RESERVED);
+	smr_mask = (smr & (ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID)) >> 16;
+	sid &= (ARM_SMMU_SMR_ID & ~ARM_SMMU_SMR_RESERVED);
+
+	return !((sid ^ smr_sid) & ~smr_mask);
+}
+
+static bool smmuv2_smr_is_exact_sid(u32 smr, u32 sid)
+{
+	u32 smr_mask = (smr & (ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID)) >> 16;
+
+	return smmuv2_smr_matches_sid(smr, sid) && !smr_mask;
+}
+
+static int smmuv2_dev_block_dma(struct kvm_hyp_iommu *iommu, u32 sid,
+				bool is_host_to_guest)
+{
+	struct smmu_v2_nested *smmu = to_smmu_v2(iommu);
+	u32 smr_val, s2cr_val = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_FAULT);
+	int i, ret = 0;
+	int hw_smr_idx;
+
+	if (!smmuv2_owns_iommu(iommu))
+		return -ENODEV;
+
+	kvm_iommu_lock(iommu);
+
+	if (is_host_to_guest) {
+		/*
+		 * VFIO's blocking domain leaves a valid SMR with a FAULT S2CR.
+		 * The guest attach path programs the SID in a reserved guest SMR,
+		 * so the old host SMR must be invalidated first.
+		 */
+		for (i = 0; i < smmu->num_smr; i++) {
+			if (!(smmu->smr_pool[i] & ARM_SMMU_SMR_VALID) ||
+			    !smmuv2_smr_matches_sid(smmu->smr_pool[i], sid))
+				continue;
+
+			if (!smmuv2_smr_is_exact_sid(smmu->smr_pool[i], sid)) {
+				ret = -EBUSY;
+				goto out_unlock;
+			}
+
+			smmuv2_s2cr_program(smmu, i, smmu->host_s2_cb_idx, s2cr_val);
+
+			smr_val = smmu->smr_pool[i] & ~ARM_SMMU_SMR_VALID;
+			ret = smmuv2_smr_program(smmu, i, smr_val);
+			if (!ret) {
+				smmu->smr_pool[i] |= ARM_SMMU_SMR_VALID_BEFORE_DA;
+				arm_smmu_tlb_inv_vmid(smmu, HOST_S2_VMID);
+			}
+			goto out_unlock;
+		}
+	} else {
+		/*
+		 * detach_dev should have cleared the guest SMR already.
+		 * If there's a force teardown, block the matching guest stream
+		 */
+		for (i = 0; i < smmu->num_guest_smr; i++) {
+			hw_smr_idx = smmu->guest_smr_base + i;
+
+			if (!(smmu->smr_pool[hw_smr_idx] & ARM_SMMU_SMR_VALID) ||
+			    !smmuv2_smr_matches_sid(smmu->smr_pool[hw_smr_idx], sid))
+				continue;
+
+			smmuv2_s2cr_program(smmu, hw_smr_idx, smmu->host_s2_cb_idx,
+					    s2cr_val);
+
+			ret = smmuv2_smr_program(smmu, hw_smr_idx, 0);
+			if (ret)
+				goto out_unlock;
+
+			smmu->guest_smr_pool[i] = ARM_SMMU_GUEST_SMR_FREE;
+			break;
+		}
+
+		for (i = 0; i < smmu->num_smr; i++) {
+			if ((smmu->smr_pool[i] & ARM_SMMU_SMR_VALID) ||
+			    !(smmu->smr_pool[i] & ARM_SMMU_SMR_VALID_BEFORE_DA) ||
+			    !smmuv2_smr_is_exact_sid(smmu->smr_pool[i], sid))
+				continue;
+
+			smr_val = (smmu->smr_pool[i] & ~ARM_SMMU_SMR_VALID_BEFORE_DA) |
+				   ARM_SMMU_SMR_VALID;
+
+			ret = smmuv2_smr_program(smmu, i, smr_val);
+			if (!ret)
+				arm_smmu_tlb_inv_vmid(smmu, HOST_S2_VMID);
+
+			goto out_unlock;
+		}
+	}
+out_unlock:
+	kvm_iommu_unlock(iommu);
+	return ret;
+}
+
 static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 			     struct kvm_hyp_iommu_domain *domain,
 			     u32 sid, u32 pasid, u32 pasid_bits,
@@ -842,31 +989,37 @@ static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 
 	/* Allocate a CB for this domain, if not yet assigned */
 	if (guest_domain->cb_idx < 0) {
+		guest_cb = -1;
 		for (i = 0; i < smmu->num_guest_cb; i++) {
-			/* Assumption here - domain_id couldn't be 0 */
 			if (smmu->guest_cb_pool[i] == ARM_SMMU_GUEST_CB_FREE) {
-				smmu->guest_cb_pool[i] = (u32)domain_id;
 				guest_cb = i + smmu->guest_cb_base;
-				guest_domain->cb_idx = guest_cb;
-
-				/* Bind domain to this SMMU (v1: single SMMU per domain). */
-				guest_domain->iommu = iommu;
 				break;
 			}
 		}
 
-		if (guest_domain->cb_idx < 0) {
+		if (guest_cb < 0) {
 			kvm_iommu_unlock(iommu);
 			return -ENOSPC;
 		}
 
+		ret = smmuv2_alloc_guest_vmid(domain_id);
+		if (ret < 0) {
+			kvm_iommu_unlock(iommu);
+			return ret;
+		}
+		guest_domain->vmid = ret;
+		guest_domain->cb_idx = guest_cb;
+		/* Bind domain to this SMMU (v1: single SMMU per domain). */
+		guest_domain->iommu = iommu;
+		smmu->guest_cb_pool[i] = (u32)domain_id;
+
 		new_cb = true;
 
-		/* Program CBAR - S2 transl with domain_id as VMID */
+		/* Program CBAR with the separately allocated 8-bit HW VMID. */
 		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S2_TRANS);
-		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_VMID, domain->domain_id);
+		cbar_val |= FIELD_PREP(ARM_SMMU_CBAR_VMID, guest_domain->vmid);
 
-		smmuv2_cbar_program(smmu, guest_cb, domain->domain_id, cbar_val);
+		smmuv2_cbar_program(smmu, guest_cb, guest_domain->vmid, cbar_val);
 
 		/* Program the guest S2 CB (TTBR/SCTLR) from the domain page table */
 		smmu_program_stage_2(smmu, guest_cb, guest_domain->pgtable);
@@ -894,6 +1047,8 @@ static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 		if (new_cb) {
 			smmu->guest_cb_pool[guest_cb - smmu->guest_cb_base] =
 				ARM_SMMU_GUEST_CB_FREE;
+			smmuv2_free_guest_vmid(domain_id, guest_domain->vmid);
+			guest_domain->vmid = ARM_SMMU_GUEST_VMID_INVALID;
 			guest_domain->cb_idx = -1;
 			guest_domain->iommu = NULL;
 		}
@@ -913,6 +1068,43 @@ static int smmuv2_attach_dev(struct kvm_hyp_iommu *iommu,
 	kvm_iommu_unlock(iommu);
 
 	return 0;
+}
+
+/* Caller must hold kvm_iommu_lock() */
+static void smmuv2_block_guest_smr(struct smmu_v2_nested *smmu,
+				   u32 hw_smr_idx)
+{
+	u32 s2cr_val = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_FAULT);
+
+	smmuv2_s2cr_program(smmu, hw_smr_idx, smmu->host_s2_cb_idx, s2cr_val);
+	smmuv2_smr_program(smmu, hw_smr_idx, 0);
+}
+
+static void smmuv2_free_guest_smr(struct smmu_v2_nested *smmu,
+				  int guest_smr_idx)
+{
+	u32 hw_smr_idx = smmu->guest_smr_base + guest_smr_idx;
+
+	smmuv2_block_guest_smr(smmu, hw_smr_idx);
+	smmu->guest_smr_pool[guest_smr_idx] = ARM_SMMU_GUEST_SMR_FREE;
+}
+
+static void smmuv2_free_guest_cb(struct kvm_hyp_iommu_domain *domain)
+{
+	struct smmu_nested_guest_domain *guest_domain = domain->priv;
+	struct smmu_v2_nested *smmu = to_smmu_v2(guest_domain->iommu);
+	int cb_idx = guest_domain->cb_idx;
+
+	/* Flush the CB's stale S2 entries before returning it to the pool. */
+	if (guest_domain->vmid != ARM_SMMU_GUEST_VMID_INVALID) {
+		arm_smmu_tlb_inv_vmid(smmu, guest_domain->vmid);
+		smmuv2_free_guest_vmid(domain->domain_id, guest_domain->vmid);
+	}
+
+	smmu->guest_cb_pool[cb_idx - smmu->guest_cb_base] = ARM_SMMU_GUEST_CB_FREE;
+	guest_domain->vmid = ARM_SMMU_GUEST_VMID_INVALID;
+	guest_domain->cb_idx = -1;
+	guest_domain->iommu = NULL;
 }
 
 static int smmuv2_detach_dev(struct kvm_hyp_iommu *iommu,
@@ -940,6 +1132,9 @@ static int smmuv2_detach_dev(struct kvm_hyp_iommu *iommu,
 	if (guest_cb < 0)
 		return 0;
 
+	if (guest_domain->vmid == ARM_SMMU_GUEST_VMID_INVALID)
+		return -EINVAL;
+
 	kvm_iommu_lock(iommu);
 
 	for (i = 0; i < smmu->num_guest_smr; i++) {
@@ -951,27 +1146,47 @@ static int smmuv2_detach_dev(struct kvm_hyp_iommu *iommu,
 		if ((smmu->smr_pool[guest_smr] & ARM_SMMU_SMR_ID)
 			== (sid & ARM_SMMU_SMR_ID)) {
 			sid_found = true;
-
-			smmuv2_smr_program(smmu, guest_smr, 0);
-			smmuv2_s2cr_program(smmu, guest_smr, guest_cb, 0);
-
-			smmu->guest_smr_pool[i] = ARM_SMMU_GUEST_SMR_FREE;
+			smmuv2_free_guest_smr(smmu, i);
 		} else {
 			cb_in_use = true;
 		}
 	}
 
-	if (!cb_in_use) {
-		/* Flush the CB's stale S2 entries before returning it to the pool. */
-		arm_smmu_tlb_inv_vmid(smmu, domain->domain_id);
-		smmu->guest_cb_pool[guest_cb - smmu->guest_cb_base] = ARM_SMMU_GUEST_CB_FREE;
-		guest_domain->cb_idx = -1;
-		guest_domain->iommu = NULL;
-	}
+	if (!cb_in_use)
+		smmuv2_free_guest_cb(domain);
 
 	if (!sid_found)
 		smmu_v2_debug_print("detach_dev: SID 0x%x not found in guest SMR pool\n", sid);
 
+	kvm_iommu_unlock(iommu);
+
+	return 0;
+}
+
+static int smmuv2_free_domain_resources(struct kvm_hyp_iommu_domain *domain)
+{
+	struct smmu_nested_guest_domain *guest_domain = domain->priv;
+	struct kvm_hyp_iommu *iommu = guest_domain->iommu;
+	struct smmu_v2_nested *smmu = to_smmu_v2(iommu);
+	int i, cb_idx;
+
+	if (!smmuv2_owns_iommu(iommu))
+		return -ENODEV;
+
+	cb_idx = guest_domain->cb_idx;
+	if (cb_idx < 0)
+		return 0;
+
+	kvm_iommu_lock(iommu);
+
+	for (i = 0; i < smmu->num_guest_smr; i++) {
+		if (smmu->guest_smr_pool[i] != cb_idx)
+			continue;
+
+		smmuv2_free_guest_smr(smmu, i);
+	}
+
+	smmuv2_free_guest_cb(domain);
 	kvm_iommu_unlock(iommu);
 
 	return 0;
@@ -1213,8 +1428,10 @@ const struct smmu_vendor_callbacks v2callbacks = {
 	.dabt_hdl = smmuv2_nesting_dabt_handler,
 	.get_iommu_by_id = smmuv2_get_iommu_by_id,
 	.get_iommu_token_by_id = smmuv2_id_to_token,
+	.dev_block_dma = smmuv2_dev_block_dma,
 	.attach_dev = smmuv2_attach_dev,
 	.detach_dev = smmuv2_detach_dev,
+	.free_domain_resources = smmuv2_free_domain_resources,
 };
 
 static struct smmu_vendor_driver smmuv2_driver = {
@@ -1253,14 +1470,28 @@ int smmuv2_hyp_nesting_init(void)
 
 	for_each_smmu(smmu) {
 		u64 page_pa;
+		int j;
+		u32 cb_pages = max(1UL, (1UL << smmu->pgshift) >> PAGE_SHIFT);
 
 		page_pa = (u64)arm_smmu_page_pa(smmu, smmu->host_s2_cb_idx);
 
-		/* Donate the S2 context bank page to hypervisor */
-		ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, 1, true);
+		/* Donate the host S2 context bank page to hypervisor */
+		ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, cb_pages, true);
 		if (ret) {
-			smmu_v2_debug_print("Failed to donate CB page: %d\n", ret);
+			smmu_v2_debug_print("Failed to donate host CB page: %d\n", ret);
 			return ret;
+		}
+
+		/* Donate the guest S2 context bank pages to hypervisor */
+		for (j = 0; j < smmu->num_guest_cb; j++) {
+			int cb_idx = smmu->guest_cb_base + j;
+
+			page_pa = (u64)arm_smmu_page_pa(smmu, cb_idx);
+			ret = ___pkvm_host_donate_hyp(page_pa >> PAGE_SHIFT, cb_pages, true);
+			if (ret) {
+				smmu_v2_debug_print("Failed to donate guest CB[%d] page: %d\n", cb_idx, ret);
+				return ret;
+			}
 		}
 	}
 

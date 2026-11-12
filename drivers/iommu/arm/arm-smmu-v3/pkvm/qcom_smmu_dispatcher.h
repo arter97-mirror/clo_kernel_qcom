@@ -35,9 +35,10 @@ struct smmu_nested_domain {
  */
 /*
  * smmu_nested_guest_domain:
- * @domain: back-ptr; domain_id is the SMMUv3 VMID (S2) / ASID (S1)
+ * @domain: back-ptr; domain_id is the pKVM IOMMU-domain handle
  * @iommu: owning SMMU, NULL until attach
  * @cb_idx: SMMUv2 guest S2 CB, -1 until attach
+ * @vmid: SMMUv2/v3 VMID, ARM_SMMU_GUEST_VMID_INVALID until attach
  * @pgt_lock: serializes map/unmap on @pgtable
  * @pgtable: S2 page table, NULL until attach
  */
@@ -45,6 +46,7 @@ struct smmu_nested_guest_domain {
 	struct kvm_hyp_iommu_domain	*domain;
 	struct kvm_hyp_iommu		*iommu;
 	int				cb_idx;
+	int				vmid;
 	hyp_spinlock_t			pgt_lock;
 	struct io_pgtable		*pgtable;
 };
@@ -63,6 +65,9 @@ struct smmu_vendor_callbacks {
 	int (*detach_dev)(struct kvm_hyp_iommu *iommu,
 			  struct kvm_hyp_iommu_domain *domain,
 			  u32 sid, u32 pasid);
+	int (*dev_block_dma)(struct kvm_hyp_iommu *iommu, u32 endpoint_id,
+			     bool is_host_to_guest);
+	int (*free_domain_resources)(struct kvm_hyp_iommu_domain *domain);
 };
 
 /* SMMU vendor driver structure */

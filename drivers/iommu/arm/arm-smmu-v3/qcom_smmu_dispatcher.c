@@ -10,6 +10,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/iommu.h>
 #include <linux/kvm_host.h>
 #include "smmuv2_nesting.h"
 #include "arm_smmu_v3_nested.h"
@@ -173,17 +174,55 @@ static int qcom_smmu_nesting_init(void)
 
 static pkvm_handle_t qcom_smmu_get_iommu_id(struct device_node *np)
 {
-	return (pkvm_handle_t)0;
+	struct resource res;
+
+	if (of_address_to_resource(np, 0, &res))
+		return 0;
+
+	return (pkvm_handle_t)res.start;
 }
 
 static void qcom_smmu_nesting_remove(void)
 {
 }
 
+static int qcom_smmu_num_ids(struct device *dev)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+
+	if (!fwspec)
+		return -ENODEV;
+
+	return fwspec->num_ids;
+}
+
+static int qcom_smmu_device_id(struct device *dev, u32 idx,
+			       pkvm_handle_t *out_iommu, u32 *out_sid)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+	struct device_node *np;
+
+	if (!fwspec)
+		return -ENODEV;
+	if (idx >= fwspec->num_ids)
+		return -ENOENT;
+
+	np = to_of_node(fwspec->iommu_fwnode);
+	if (!np)
+		return -ENODEV;
+
+	*out_sid = fwspec->ids[idx];
+	*out_iommu = qcom_smmu_get_iommu_id(np);
+
+	return 0;
+}
+
 struct kvm_iommu_driver qcom_smmu_nesting_ops = {
 	.init_driver = qcom_smmu_nesting_init,
 	.remove_driver = qcom_smmu_nesting_remove,
 	.get_iommu_id_by_of = qcom_smmu_get_iommu_id,
+	.get_device_iommu_num_ids = qcom_smmu_num_ids,
+	.get_device_iommu_id = qcom_smmu_device_id,
 };
 
 static int qcom_smmu_nesting_register(void)
