@@ -890,10 +890,21 @@ bool msm_gem_active(struct drm_gem_object *obj)
 
 int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 {
+	struct msm_gem_object *msm_obj;
+	struct drm_device *dev;
 	bool write = !!(op & MSM_PREP_WRITE);
 	unsigned long remain =
 		op & MSM_PREP_NOSYNC ? 0 : timeout_to_jiffies(timeout);
 	long ret;
+
+	if (!obj)
+		return -EINVAL;
+
+	msm_obj = to_msm_bo(obj);
+	dev = obj->dev;
+
+	if (!msm_obj || !dev)
+		return -EINVAL;
 
 	if (op & MSM_PREP_BOOST) {
 		dma_resv_set_deadline(obj->resv, dma_resv_usage_rw(write),
