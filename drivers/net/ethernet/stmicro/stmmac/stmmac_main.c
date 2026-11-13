@@ -8226,10 +8226,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->addr = page_pool_get_dma_addr(buf->page);
-				if (!buf->addr) {
-					pr_err("buf->addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 			}
 
 			if (priv->sph && !buf->sec_page) {
@@ -8238,10 +8234,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->sec_addr = page_pool_get_dma_addr(buf->sec_page);
-				if (!buf->sec_addr) {
-					pr_err("buf->sec_addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 				stmmac_set_desc_sec_addr(priv, p, buf->sec_addr, true);
 			} else {
 				buf->sec_page = NULL;
