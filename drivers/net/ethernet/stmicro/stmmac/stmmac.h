@@ -130,6 +130,7 @@ struct stmmac_rx_queue {
 	unsigned int dirty_rx;
 	unsigned int buf_alloc_num;
 	u32 rx_zeroc_thresh;
+	unsigned int napi_skb_frag_size;
 	dma_addr_t dma_rx_phy;
 	u32 rx_tail_addr;
 	unsigned int state_saved;
@@ -522,7 +523,7 @@ static inline unsigned int stmmac_rx_offset(struct stmmac_priv *priv)
 	if (stmmac_xdp_is_enabled(priv))
 		return XDP_PACKET_HEADROOM;
 
-	return 0;
+	return NET_SKB_PAD;
 }
 
 int stmmac_phy_setup(struct stmmac_priv *priv);
