@@ -1192,6 +1192,7 @@ static void gpi_disable_interrupts(struct gpii *gpii)
 				    default_reg[i].shift,
 				    default_reg[i].val);
 	gpii->cntxt_type_irq_msk = 0;
+	irq_update_affinity_hint(gpii->irq, NULL);
 	free_irq(gpii->irq, gpii);
 	gpii->configured_irq = false;
 }
@@ -4085,6 +4086,9 @@ static int gpi_config(struct dma_chan *chan,
 			}
 			/* Save mask so it can be re-applied after deep sleep resume */
 			cpumask_copy(&gpii->cpu_affinity_mask, &gpi_ctrl->cpu_affinity.cpu_mask);
+			/* Retain the GPI-owned mask, not the client command. */
+			irq_update_affinity_hint(gpii->irq,
+						 &gpii->cpu_affinity_mask);
 			GPI_LOG(gpii->gpi_dev, "gpii:%d CPU affinity set: irq:%d CPUs:%*pbl\n",
 				gpii->gpii_id, gpii->irq,
 				cpumask_pr_args(&gpi_ctrl->cpu_affinity.cpu_mask));

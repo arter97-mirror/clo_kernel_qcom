@@ -7,6 +7,7 @@
 #ifndef __MSM_GPI_H_
 #define __MSM_GPI_H_
 
+#include <linux/cpumask.h>
 #include <linux/types.h>
 
 struct __packed msm_gpi_tre {

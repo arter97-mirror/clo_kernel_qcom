@@ -5,6 +5,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
@@ -178,6 +179,7 @@ struct geni_i2c_dev {
 	void __iomem *base;
 	unsigned int tx_wm;
 	int irq;
+	int irq_affinity_cpu;
 	int err;
 	u32 xfer_timeout;
 	struct i2c_adapter adap;
@@ -1290,6 +1292,38 @@ static void gi2c_gsi_rx_cb(void *ptr)
 	}
 }
 
+static int geni_i2c_gsi_set_irq_affinity(struct geni_i2c_dev *gi2c)
+{
+	struct msm_gpi_ctrl ctrl = { .cmd = MSM_GPI_SET_CPU_AFFINITY };
+	void *private;
+	int ret;
+
+	if (gi2c->irq_affinity_cpu < 0)
+		return 0;
+
+	if (!cpu_online(gi2c->irq_affinity_cpu)) {
+		dev_err(gi2c->dev, "GPI IRQ affinity CPU%d is offline\n",
+			gi2c->irq_affinity_cpu);
+		return -EINVAL;
+	}
+
+	cpumask_copy(&ctrl.cpu_affinity.cpu_mask,
+		     cpumask_of(gi2c->irq_affinity_cpu));
+	/* TX and RX share the GPI IRQ; preserve the channel's PM control. */
+	private = gi2c->tx_c->private;
+	gi2c->tx_c->private = &ctrl;
+	ret = dmaengine_slave_config(gi2c->tx_c, NULL);
+	gi2c->tx_c->private = private;
+	if (ret)
+		dev_err(gi2c->dev, "Failed to set GPI IRQ CPU%d: %d\n",
+			gi2c->irq_affinity_cpu, ret);
+	else
+		dev_dbg(gi2c->dev, "Requested GPI IRQ affinity for CPU%d\n",
+			 gi2c->irq_affinity_cpu);
+
+	return ret;
+}
+
 static int geni_i2c_gsi_request_channel(struct geni_i2c_dev *gi2c)
 {
 	int ret = 0;
@@ -1334,6 +1368,10 @@ static int geni_i2c_gsi_request_channel(struct geni_i2c_dev *gi2c)
 				"rx dma slave config ret :%d\n", ret);
 		goto dmaengine_slave_config_fail;
 	}
+
+	ret = geni_i2c_gsi_set_irq_affinity(gi2c);
+	if (ret)
+		goto dmaengine_slave_config_fail;
 
 	gi2c->tx_cb.userdata = gi2c;
 	gi2c->rx_cb.userdata = gi2c;
@@ -3165,6 +3203,56 @@ static int geni_se_handle_common_resources(struct platform_device *pdev, struct 
 	return ret;
 }
 
+static int geni_i2c_get_irq_affinity(struct geni_i2c_dev *gi2c)
+{
+	struct device_node *np = gi2c->dev->of_node;
+	const char *property = "qcom,irq-affinity-cpu";
+	struct device_node *cpu_np;
+	int cpu;
+
+	gi2c->irq_affinity_cpu = -1;
+	if (!of_property_present(np, property))
+		return 0;
+
+	if (of_property_count_u32_elems(np, property) != 1)
+		return dev_err_probe(gi2c->dev, -EINVAL,
+				     "%s requires one CPU phandle\n", property);
+
+	cpu_np = of_parse_phandle(np, property, 0);
+	if (!cpu_np)
+		return dev_err_probe(gi2c->dev, -EINVAL,
+				     "Invalid %s phandle\n", property);
+
+	cpu = of_cpu_node_to_id(cpu_np);
+	of_node_put(cpu_np);
+	if (cpu < 0)
+		return dev_err_probe(gi2c->dev, cpu,
+				     "%s must reference a possible CPU\n",
+				     property);
+
+	gi2c->irq_affinity_cpu = cpu;
+	return 0;
+}
+
+static int geni_i2c_set_se_irq_affinity(struct geni_i2c_dev *gi2c)
+{
+	int ret;
+
+	if (gi2c->irq_affinity_cpu < 0)
+		return 0;
+
+	ret = irq_set_affinity(gi2c->irq,
+			       cpumask_of(gi2c->irq_affinity_cpu));
+	if (ret)
+		return dev_err_probe(gi2c->dev, ret,
+				     "Failed to set SE IRQ CPU%d\n",
+				     gi2c->irq_affinity_cpu);
+
+	dev_info(gi2c->dev, "SE IRQ affinity set to CPU%d\n",
+		 gi2c->irq_affinity_cpu);
+	return 0;
+}
+
 /**
  * geni_i2c_resources_init: initialize clk, icc vote, read dt property
  * @pdev: Platform driver handle
@@ -3282,7 +3370,7 @@ static int geni_i2c_resources_init(struct platform_device *pdev, struct geni_i2c
 		return ret;
 	}
 
-	return 0;
+	return geni_i2c_set_se_irq_affinity(gi2c);
 }
 static int geni_i2c_probe(struct platform_device *pdev)
 {
@@ -3295,11 +3383,14 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (!gi2c)
 		return -ENOMEM;
 
+	gi2c->dev = dev;
+	ret = geni_i2c_get_irq_affinity(gi2c);
+	if (ret)
+		return ret;
+
 	if (arr_idx < MAX_SE)
 		/* Debug purpose */
 		gi2c_dev_dbg[arr_idx++] = gi2c;
-
-	gi2c->dev = dev;
 
 	pr_info("boot_kpi: M - DRIVER GENI_I2C Init\n");
 
