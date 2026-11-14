@@ -58,6 +58,8 @@
  * @soc:            Reference to soc_data of platform specific data.
  * @regs:           Base addresses for the TLMM tiles.
  * @phys_base:      Physical base address
+ * @saved_gpios:    GPIOs saved during suspend.
+ * @configured_gpios: GPIOs that have had pinconf applied via msm_config_group_set().
  */
 struct msm_pinctrl {
 	struct device *dev;
@@ -76,6 +78,8 @@ struct msm_pinctrl {
 	DECLARE_BITMAP(skip_wake_irqs, MAX_NR_GPIO);
 	DECLARE_BITMAP(disabled_for_mux, MAX_NR_GPIO);
 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+	DECLARE_BITMAP(saved_gpios, MAX_NR_GPIO);
+	DECLARE_BITMAP(configured_gpios, MAX_NR_GPIO);
 
 	const struct msm_pinctrl_soc_data *soc;
 	void __iomem *regs[MAX_NR_TILES];
@@ -557,6 +561,8 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 		msm_writel_ctl(val, pctrl, g);
 		raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 	}
+	if (group < pctrl->soc->ngpios)
+		set_bit(group, pctrl->configured_gpios);
 
 	return 0;
 }
@@ -1534,6 +1540,23 @@ static void msm_pinctrl_setup_pm_reset(struct msm_pinctrl *pctrl)
 		}
 }
 
+/*
+ * A pin this kernel never requested is configured by its owner, such as
+ * firmware or another VM, and writing it back would undo that configuration.
+ */
+static bool msm_pinctrl_pin_in_use(struct msm_pinctrl *pctrl, unsigned int pin)
+{
+	struct pin_desc *desc = pin_desc_get(pctrl->pctrl, pin);
+
+	if (gpiochip_line_is_irq(&pctrl->chip, pin))
+		return true;
+	if (!desc)
+		return false;
+
+	guard(mutex)(&desc->mux_lock);
+	return desc->mux_usecount || desc->gpio_owner;
+}
+
 static int msm_pinctrl_save_hw_ctx(struct msm_pinctrl *pctrl)
 {
 	const struct msm_pingroup *pgroup;
@@ -1541,11 +1564,18 @@ static int msm_pinctrl_save_hw_ctx(struct msm_pinctrl *pctrl)
 	unsigned long *valid_mask = pctrl->chip.valid_mask;
 	u32 i;
 
+	bitmap_zero(pctrl->saved_gpios, MAX_NR_GPIO);
+
 	/* All normal gpios will have common registers, first save them */
 	for (i = 0; i < soc->ngpios; i++) {
 		if (valid_mask && !test_bit(i, valid_mask))
 			continue;
 
+		if (!msm_pinctrl_pin_in_use(pctrl, i) &&
+		    !test_bit(i, pctrl->configured_gpios))
+			continue;
+
+		__set_bit(i, pctrl->saved_gpios);
 		pgroup = &soc->groups[i];
 
 		pctrl->gpio_regs[i].ctl_reg =
@@ -1578,14 +1608,13 @@ static int msm_pinctrl_restore_hw_ctx(struct msm_pinctrl *pctrl)
 	u32 i;
 	const struct msm_pingroup *pgroup;
 	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
-	unsigned long *valid_mask = pctrl->chip.valid_mask;
 
 	if (!pctrl->gpio_regs)
 		return -EINVAL;
 
 	/* Restore normal gpios */
 	for (i = 0; i < soc->ngpios; i++) {
-		if (valid_mask && !test_bit(i, valid_mask))
+		if (!test_bit(i, pctrl->saved_gpios))
 			continue;
 
 		pgroup = &soc->groups[i];
