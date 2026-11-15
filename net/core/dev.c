@@ -2122,6 +2122,10 @@ static int call_netdevice_notifiers_mtu(unsigned long val,
 bool fast_tc_filter;
 EXPORT_SYMBOL_GPL(fast_tc_filter);
 
+/* By default SFE egress packet filtering will be disabled. */
+bool egress_filter;
+EXPORT_SYMBOL_GPL(egress_filter);
+
 #ifdef CONFIG_NET_INGRESS
 static DEFINE_STATIC_KEY_FALSE(ingress_needed_key);
 
@@ -3885,9 +3889,9 @@ static int xmit_one(struct sk_buff *skb, struct net_device *dev,
 	int rc;
 
 	/* If this skb has been fast forwarded then we don't want it to
-	 * go to any taps (by definition we're trying to bypass them).
+	 * go to any taps unless SFE egress filtering is enabled.
 	 */
-	if (unlikely(!skb->fast_forwarded)) {
+	if (unlikely(!skb->fast_forwarded || egress_filter)) {
 		if (dev_nit_active(dev))
 			dev_queue_xmit_nit(skb, dev);
 	}
