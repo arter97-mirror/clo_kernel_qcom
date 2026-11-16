@@ -731,6 +731,9 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 
 	init_completion(&q6v5->start_done);
 	init_completion(&q6v5->stop_done);
+	/* Completed from the IRQ handlers armed below; init before they fire. */
+	if (early_boot)
+		init_completion(&q6v5->subsys_booted);
 	q6v5->ws = wakeup_source_register(q6v5->dev, "remoteproc SSR wake lock");
 	if (!q6v5->ws) {
 		dev_err(&pdev->dev, "failed to allocate wakeup source\n");

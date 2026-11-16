@@ -1513,7 +1513,8 @@ static int adsp_attach(struct rproc *rproc)
 
 	if (adsp->q6v5.early_boot) {
 		timer_setup(&adsp->boot_timer, read_early_boot_register, 0);
-		init_completion(&adsp->q6v5.subsys_booted);
+		/* Initialized in qcom_q6v5_init(); just reset the count. */
+		reinit_completion(&adsp->q6v5.subsys_booted);
 
 		read_early_boot_register(&(adsp->boot_timer));
 
