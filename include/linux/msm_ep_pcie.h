@@ -138,6 +138,7 @@ struct ep_pcie_hw {
 				bool enable);
 	int (*configure_inactivity_timer)(struct ep_pcie_inactivity *param);
 	int (*get_capability)(struct ep_pcie_cap *ep_cap);
+	struct device *(*get_hdma_handle)(void);
 };
 
 /*
@@ -321,6 +322,8 @@ int ep_pcie_config_db_routing(struct ep_pcie_hw *phandle,
 int ep_pcie_mask_irq_event(struct ep_pcie_hw *phandle,
 				enum ep_pcie_irq_event event,
 				bool enable);
+
+struct device *ep_pcie_get_hdma_handle(struct ep_pcie_hw *phandle);
 
 /*
  * ep_pcie_configure_inactivity_timer - Configure timer to trigger

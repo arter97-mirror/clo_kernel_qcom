@@ -226,3 +226,12 @@ int ep_pcie_core_get_capability(struct ep_pcie_hw *phandle,
 	return phandle->get_capability(ep_cap);
 }
 EXPORT_SYMBOL_GPL(ep_pcie_core_get_capability);
+
+struct device *ep_pcie_get_hdma_handle(struct ep_pcie_hw *phandle)
+{
+	if (WARN_ON(!phandle))
+		return NULL;
+
+	return phandle->get_hdma_handle();
+}
+EXPORT_SYMBOL_GPL(ep_pcie_get_hdma_handle);
