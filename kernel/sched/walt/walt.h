@@ -51,6 +51,7 @@
 
 /* Adaptive cgroups related declarations */
 #define  MAX_ADAPTIVE_CGRP_NODES 5
+
 struct walt_adaptive_cgroup {
 	struct ctl_table_header *header;
 	struct ctl_table table[MAX_ADAPTIVE_CGRP_NODES];
