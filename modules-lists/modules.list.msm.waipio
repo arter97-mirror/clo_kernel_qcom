@@ -112,3 +112,6 @@ pinctrl-spmi-gpio.ko
 qcom_geni_serial.ko
 phy-qcom-ufs-qmp-v4-diwali.ko
 phy-qcom-ufs-qmp-v4-waipio.ko
+qnoc-diwali.ko
+gcc-fillmore.ko
+dispcc-diwali.ko
