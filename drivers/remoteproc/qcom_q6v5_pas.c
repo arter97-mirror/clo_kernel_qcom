@@ -1154,7 +1154,7 @@ int rproc_set_state(struct rproc *rproc, bool state)
 	}
 
 	adsp = (struct qcom_adsp *)rproc->priv;
-	if (!adsp->q6v5.running) {
+	if (!atomic_read(&adsp->q6v5.running)) {
 		dev_err(adsp->dev, "rproc is not running\n");
 		return -EINVAL;
 	} else if (!adsp->q6v5.handover_issued) {
@@ -1526,7 +1526,23 @@ static int adsp_attach(struct rproc *rproc)
 			rproc->state = RPROC_CRASHED;
 			panic("Panicking, timed out on ping/pong for %s\n", rproc->name);
 		}
-		adsp->q6v5.running = true;
+		atomic_set(&adsp->q6v5.running, 1);
+
+		/*
+		 * Balance the disable_irq() from qcom_q6v5_init(). The handover IRQ
+		 * was never enabled in this path (adsp_start/qcom_q6v5_prepare was
+		 * not called for early_boot). Without this, the depth counter stays
+		 * at 1 after the first SSR: adsp_stop's disable_irq brings it to 2,
+		 * and recovery's qcom_q6v5_prepare enable_irq only reaches 1 — the
+		 * IRQ never fires, leaving the ICC proxy vote stuck at UINT_MAX.
+		 *
+		 * Mark handover_issued=true since proxy resources (ICC/regulators)
+		 * were never acquired via this attach path; adsp_stop must not call
+		 * qcom_pas_handover to release them.
+		 */
+
+		adsp->q6v5.handover_issued = true;
+		enable_irq(adsp->q6v5.handover_irq);
 
 		if (!adsp->firmware) {
 			ret = request_firmware(&adsp->firmware, rproc->firmware, adsp->dev);
@@ -3727,6 +3743,20 @@ static const struct adsp_data glymur_cdsp_resource = {
 	.smem_host_id = 5,
 };
 
+static const struct adsp_data glymur_soccp_resource = {
+	.crash_reason_smem = 656,
+	.firmware_name = "soccp.mbn",
+	.dtb_firmware_name = "soccp_dtb.mbn",
+	.pas_id = 51,
+	.dtb_pas_id = 0x41,
+	.minidump_id = 24,
+	.uses_elf64 = true,
+	.ssr_name = "soccp",
+	.sysmon_name = "soccp",
+	.early_boot = true,
+	.auto_boot = true,
+};
+
 static const struct adsp_data waipio_adsp_resource = {
 	.crash_reason_smem = 423,
 	.firmware_name = "adsp.mdt",
@@ -3962,6 +3992,7 @@ static const struct of_device_id adsp_of_match[] = {
 	{ .compatible = "qcom,diwali-adsp-pas", .data = &diwali_adsp_resource},
 	{ .compatible = "qcom,diwali-cdsp-pas", .data = &diwali_cdsp_resource},
 	{ .compatible = "qcom,diwali-modem-pas", .data = &diwali_mpss_resource},
+	{ .compatible = "qcom,glymur-soccp-pas", .data = &glymur_soccp_resource},
 	{ },
 };
 MODULE_DEVICE_TABLE(of, adsp_of_match);
