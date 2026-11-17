@@ -162,7 +162,7 @@ extern int qcom_scm_disable_sdi(void);
 extern int qcom_scm_tsens_reinit(int *tsens_ret);
 
 bool qcom_scm_is_available(void);
-
+struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
 int qcom_scm_set_cold_boot_addr(void *entry);
 int qcom_scm_set_warm_boot_addr(void *entry);
 void qcom_scm_cpu_power_down(u32 flags);

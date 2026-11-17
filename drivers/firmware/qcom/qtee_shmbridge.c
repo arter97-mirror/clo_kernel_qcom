@@ -269,6 +269,15 @@ EXPORT_SYMBOL(qtee_shmbridge_inv_shm_buf);
 
 int qtee_shmbridge_driver_init(void)
 {
+#if IS_ENABLED(CONFIG_QCOM_SHM_SINGLE_MEMPOL)
+	int ret;
+	shmbridge_pool = qcom_scm_get_tzmem_pool();
+	if (IS_ERR_OR_NULL(shmbridge_pool)) {
+		ret = shmbridge_pool ? PTR_ERR(shmbridge_pool) : -EPROBE_DEFER;
+		pr_err("Failed to get qcom_tzmem_pool %d\n", ret);
+		return ret;
+	}
+#else
 	struct qcom_tzmem_pool_config pool_config;
 
 	memset(&pool_config, 0, sizeof(pool_config));
@@ -285,12 +294,17 @@ int qtee_shmbridge_driver_init(void)
 		pr_err("Failed to create qcom_tzmem_pool %ld\n", PTR_ERR(shmbridge_pool));
 		return PTR_ERR(shmbridge_pool);
 	}
+#endif
 
 	mutex_init(&bridge_list_head.lock);
 	INIT_LIST_HEAD(&bridge_list_head.head);
 
+#if IS_ENABLED(CONFIG_QCOM_SHM_SINGLE_MEMPOL)
+	pr_info("shmbridge pool is available\n");
+#else
 	pr_info("shmbridge pool of size: %#zx is created successfully\n",
 		pool_config.initial_size);
+#endif
 	return 0;
 }
 
