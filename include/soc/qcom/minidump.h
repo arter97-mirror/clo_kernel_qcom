@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * All rights reserved.
  */
 
 #ifndef __MINIDUMP_H
@@ -39,9 +40,15 @@ struct md_region {
 	u64	size;
 };
 
+/* md_pending_region - Region queued before the minidump driver probes
+ * @list:	Link in the pending list.
+ * @entry:	The region to register once the driver is up.
+ * @ssid:	Subsystem toc the entry is destined for.
+ */
 struct md_pending_region {
 	struct list_head	list;
 	struct md_region	entry;
+	u32			ssid;
 };
 
 

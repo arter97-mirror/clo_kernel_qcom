@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (c) 2017-2019, 2021, The Linux Foundation. All rights reserved.
- * Copyright (c) Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * All rights reserved.
  */
 
 #ifndef __MINIDUMP_PRIVATE_H
@@ -9,9 +10,20 @@
 
 #define MD_REVISION		1
 #define SBL_MINIDUMP_SMEM_ID	602
-#define MAX_NUM_OF_SS		10
 #define MD_SS_HLOS_ID		0
 #define SMEM_ENTRY_SIZE		40
+
+#ifdef CONFIG_QCOM_MINIDUMP_HLOS_ENCRYPTION
+/*
+ * Encryption is requested per subsystem, so the HLOS toc is marked
+ * MD_SS_ENCR_REQ as a whole. Regions which have to stay readable without
+ * decryption are registered against this dedicated subsystem instead.
+ */
+#define MD_SS_HLOS_NON_ENCR	23
+#define MD_NUM_TOCS		2
+#else
+#define MD_NUM_TOCS		1
+#endif
 
 /* Bootloader has 16 byte support, 4 bytes reserved for itself */
 #define MAX_REGION_NAME_LENGTH	16
@@ -72,17 +84,30 @@ struct md_ss_toc {
 };
 
 /**
+ * md_toc_ctx: Kernel side view of one subsystem toc
+ * @ssid : Subsystem id this toc occupies in the global toc
+ * @ss_toc : Pointer to the subsystem toc in SMEM
+ * @md_regions : Region array handed to the bootloader through
+ *		 md_ss_smem_regions_baseptr. Index 0 is the elf header.
+ */
+struct md_toc_ctx {
+	u32			ssid;
+	struct md_ss_toc	*ss_toc;
+	struct md_ss_region	*md_regions;
+};
+
+/**
  * md_global_toc: Global Table of Content
  * @md_toc_init : Global Minidump init status
  * @md_revision : Minidump revision
  * @md_enable_status : Minidump enable status
- * @md_ss_toc : Array of subsystems toc
+ * @md_ss_toc : Flexible array of subsystem tocs
  */
 struct md_global_toc {
 	u32			md_toc_init;
 	u32			md_revision;
 	u32			md_enable_status;
-	struct md_ss_toc	md_ss_toc[MAX_NUM_OF_SS];
+	struct md_ss_toc	md_ss_toc[];
 };
 
 int msm_minidump_log_init(void);
@@ -109,6 +134,12 @@ struct md_ops {
 	void (*add_header)(struct elf_shdr *shdr, struct elfhdr *ehdr, unsigned int elfh_size);
 	int (*remove_region)(const struct md_region *entry);
 	int (*add_region)(const struct md_region *entry);
+	/*
+	 * Optional. Backends which maintain per subsystem tocs implement this
+	 * to route an entry to a specific subsystem. When left NULL the core
+	 * falls back to add_region() and the ssid is ignored.
+	 */
+	int (*add_region_ssid)(const struct md_region *entry, u32 ssid);
 	int (*update_region)(int regno, const struct md_region *entry);
 	int (*get_available_region)(void);
 	bool (*md_enable)(void);
