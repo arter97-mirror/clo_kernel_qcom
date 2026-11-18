@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config QCOM_QSH_BRIDGE
+	tristate "Sensor hub userspace bridge"
+	depends on OF
+	help
+	  This option provides a character device for sensor-hub userspace
+	  clients. Requests are dispatched to kernel feature implementations,
+	  which can be enabled independently below.
+
+	  Say N if sensor-hub clients do not need this kernel interface.
+
+config QCOM_QSH_BRIDGE_REGULATOR
+	bool "Sensor hub power-rail control"
+	depends on QCOM_QSH_BRIDGE
+	depends on REGULATOR
+	help
+	  This option enables power-rail requests through the regulator framework.
+	  Rail names and operating modes are read from the device tree; clients can
+	  look up rails, cast mode votes, and query their status.
+
+	  Say N if clients do not need to control power rails through this bridge.
