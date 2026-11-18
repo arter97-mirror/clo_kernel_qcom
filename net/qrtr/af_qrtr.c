@@ -15,6 +15,7 @@
 #include <linux/rwsem.h>
 #include <linux/uidgid.h>
 #include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
 #include <linux/of_device.h>
 #include <linux/ipc_logging.h>
 #include <linux/completion.h>
@@ -330,6 +331,53 @@ static void qrtr_log_rx_msg(struct qrtr_node *node, struct sk_buff *skb)
 				  cb->type, le32_to_cpu(pkt.proc.node));
 	}
 }
+
+static bool qrtr_suspend_in_progress;
+
+static void qrtr_log_rx_context(const struct qrtr_cb *cb,
+				   const struct device *dev)
+{
+	const struct device_node *edge_np = NULL;
+	const char *edge_name = "unknown";
+	const char *edge_path = "unknown";
+	const char *rpmsg = dev ? dev_name(dev) : "unknown";
+	int service_id;
+
+	if (dev && dev->parent)
+		edge_np = dev->parent->of_node;
+	if (edge_np) {
+		of_property_read_string(edge_np, "label", &edge_name);
+		if (edge_np->full_name)
+			edge_path = edge_np->full_name;
+	}
+
+	service_id = qrtr_get_service_id(cb->src_node, cb->src_port);
+	if (service_id < 0)
+		service_id = qrtr_get_service_id(cb->dst_node, cb->dst_port);
+
+	pr_info("%s: src[0x%x:0x%x] dst[0x%x:0x%x] service[0x%x] edge[%s] edge_dt[%s] rpmsg[%s]\n",
+		__func__,cb->src_node, cb->src_port, cb->dst_node, cb->dst_port,
+		service_id, edge_name, edge_path, rpmsg);
+}
+
+static int qrtr_pm_notifier(struct notifier_block *nb,
+			    unsigned long action, void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		WRITE_ONCE(qrtr_suspend_in_progress, true);
+		break;
+	case PM_POST_SUSPEND:
+		WRITE_ONCE(qrtr_suspend_in_progress, false);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block qrtr_pm_nb = {
+	.notifier_call = qrtr_pm_notifier,
+};
 
 void qrtr_print_wakeup_reason(const void *data)
 {
@@ -1085,6 +1133,9 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 		pkt = data + hdrlen;
 		qrtr_node_assign(node, le32_to_cpu(pkt->server.node));
 	}
+
+	if (READ_ONCE(qrtr_suspend_in_progress))
+		qrtr_log_rx_context(cb, ep->dev);
 
 	qrtr_log_rx_msg(node, skb);
 	/* All control packets and non-local destined data packets should be
@@ -2354,6 +2405,10 @@ static int __init qrtr_proto_init(void)
 	if (rc)
 		goto err_proto;
 
+	rc = register_pm_notifier(&qrtr_pm_nb);
+	if (rc)
+		goto err_pm;
+
 	rc = qrtr_ns_init();
 	if (rc)
 		goto err_sock;
@@ -2363,6 +2418,8 @@ static int __init qrtr_proto_init(void)
 	return 0;
 
 err_sock:
+	unregister_pm_notifier(&qrtr_pm_nb);
+err_pm:
 	sock_unregister(qrtr_family.family);
 err_proto:
 	proto_unregister(&qrtr_proto);
@@ -2372,6 +2429,7 @@ postcore_initcall(qrtr_proto_init);
 
 static void __exit qrtr_proto_fini(void)
 {
+	unregister_pm_notifier(&qrtr_pm_nb);
 	qrtr_ns_remove();
 	sock_unregister(qrtr_family.family);
 	proto_unregister(&qrtr_proto);
