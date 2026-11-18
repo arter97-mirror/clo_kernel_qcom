@@ -348,9 +348,16 @@ static int tc_setup_cbs(struct stmmac_priv *priv,
 	unsigned long queue_mask = BIT(queue);
 	u32 mode_to_use;
 	u32 tc = queue;
+	bool hw_ok;
 	u64 value;
 	u32 ptr;
 	int ret;
+
+	/* Called with priv->lock held. If the device is closed or suspended
+	 * its registers are gated, so only the cached config is updated here
+	 * and stmmac_hw_setup() applies it on the next open/resume.
+	 */
+	hw_ok = stmmac_hw_accessible(priv);
 
 	/* Queue 0 is not AVB capable */
 	if (queue <= 0 || queue >= tx_queues_count)
@@ -397,16 +404,24 @@ static int tc_setup_cbs(struct stmmac_priv *priv,
 	for_each_set_bit(queue, &queue_mask, tx_queues_count) {
 		mode_to_use = priv->plat->tx_queues_cfg[queue].mode_to_use;
 		if (mode_to_use == MTL_QUEUE_DCB && qopt->enable) {
-			ret = stmmac_dma_qmode(priv, priv->ioaddr, queue, MTL_QUEUE_AVB);
-			if (ret)
-				return ret;
+			if (hw_ok) {
+				ret = stmmac_dma_qmode(priv, priv->ioaddr, queue,
+						       MTL_QUEUE_AVB);
+				if (ret)
+					return ret;
+			}
 
 			priv->plat->tx_queues_cfg[queue].mode_to_use = MTL_QUEUE_AVB;
 		} else if (!qopt->enable) {
-			ret = stmmac_dma_qmode(priv, priv->ioaddr, queue,
-					       MTL_QUEUE_DCB);
-			if (ret)
-				return ret;
+			/* No HW access if the registers are gated or the queue
+			 * is already DCB (nothing to undo).
+			 */
+			if (hw_ok && mode_to_use != MTL_QUEUE_DCB) {
+				ret = stmmac_dma_qmode(priv, priv->ioaddr, queue,
+						       MTL_QUEUE_DCB);
+				if (ret)
+					return ret;
+			}
 
 			priv->plat->tx_queues_cfg[queue].mode_to_use = MTL_QUEUE_DCB;
 			continue;
@@ -425,14 +440,16 @@ static int tc_setup_cbs(struct stmmac_priv *priv,
 		value = qopt->locredit * 1024ll * 8;
 		priv->plat->tx_queues_cfg[queue].low_credit = value & GENMASK(31, 0);
 
-		ret = stmmac_config_cbs(priv, priv->hw,
-					priv->plat->tx_queues_cfg[queue].send_slope,
-					priv->plat->tx_queues_cfg[queue].idle_slope,
-					priv->plat->tx_queues_cfg[queue].high_credit,
-					priv->plat->tx_queues_cfg[queue].low_credit,
-					tc);
-		if (ret)
-			return ret;
+		if (hw_ok) {
+			ret = stmmac_config_cbs(priv, priv->hw,
+						priv->plat->tx_queues_cfg[queue].send_slope,
+						priv->plat->tx_queues_cfg[queue].idle_slope,
+						priv->plat->tx_queues_cfg[queue].high_credit,
+						priv->plat->tx_queues_cfg[queue].low_credit,
+						tc);
+			if (ret)
+				return ret;
+		}
 
 		dev_info(priv->device, "CBS %s %d: send %d, idle %d, hi %d, lo %d\n",
 			 priv->plat->has_hdma ? "TC" : "queue",
