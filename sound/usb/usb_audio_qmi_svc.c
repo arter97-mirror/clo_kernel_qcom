@@ -868,7 +868,9 @@ unmap_sync:
 unmap_data:
 	uaudio_iommu_unmap(MEM_XFER_RING, tr_data_va, PAGE_SIZE, PAGE_SIZE);
 unmap_er:
+	xhci_sideband_remove_interrupter(uadev[card_num].sb);
 	uaudio_iommu_unmap(MEM_EVENT_RING, IOVA_BASE, PAGE_SIZE, PAGE_SIZE);
+	goto drop_sync_ep;
 free_sec_ring:
 	xhci_sideband_remove_interrupter(uadev[card_num].sb);
 drop_sync_ep:
@@ -942,10 +944,9 @@ static void uaudio_event_ring_cleanup_free(struct uaudio_dev *dev)
 	clear_bit(dev->card_num, &uaudio_qdev->card_slot);
 	/* all audio devices are disconnected */
 	if (!uaudio_qdev->card_slot) {
-		uaudio_iommu_unmap(MEM_EVENT_RING, IOVA_BASE, PAGE_SIZE,
-			PAGE_SIZE);
 		if (dev->chip && dev->chip->card)
 			xhci_sideband_remove_interrupter(uadev[dev->chip->card->number].sb);
+		uaudio_iommu_unmap(MEM_EVENT_RING, IOVA_BASE, PAGE_SIZE, PAGE_SIZE);
 		uaudio_dbg("all audio devices disconnected\n");
 	}
 }
