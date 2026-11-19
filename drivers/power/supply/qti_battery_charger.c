@@ -126,8 +126,11 @@ enum battery_property_id {
 	BATT_CHG_CTRL_END_THR,
 	BATT_CURR_AVG,
 	BATT_PARALLEL_CELL_COUNT,
+	BATT_CHG_NOW,
 	BATT_PROP_MAX,
 };
+
+#define BATT_PROP_MAX_BASE	BATT_CHG_NOW
 
 enum usb_property_id {
 	USB_ONLINE,
@@ -390,6 +393,7 @@ static const int battery_prop_map[BATT_PROP_MAX] = {
 	[BATT_CHG_CTRL_START_THR] = POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	[BATT_CHG_CTRL_END_THR]   = POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 	[BATT_CURR_AVG]		= POWER_SUPPLY_PROP_CURRENT_AVG,
+	[BATT_CHG_NOW]          = POWER_SUPPLY_PROP_CHARGE_NOW,
 };
 
 static const int usb_prop_map[USB_PROP_MAX] = {
@@ -1800,6 +1804,7 @@ static const enum power_supply_property x1e80100_battery_props[] = {
 	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
 	POWER_SUPPLY_PROP_POWER_NOW,
 	POWER_SUPPLY_PROP_POWER_AVG,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
 };
 
 static const struct power_supply_desc x1e80100_batt_psy_desc = {
@@ -3114,7 +3119,10 @@ static int battery_chg_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	bcdev->psy_list[PSY_TYPE_BATTERY].map = battery_prop_map;
-	bcdev->psy_list[PSY_TYPE_BATTERY].prop_count = BATT_PROP_MAX;
+	if (of_device_is_compatible(dev->of_node, "qcom,x1e80100-battery-charger"))
+		bcdev->psy_list[PSY_TYPE_BATTERY].prop_count = BATT_PROP_MAX;
+	else
+		bcdev->psy_list[PSY_TYPE_BATTERY].prop_count = BATT_PROP_MAX_BASE;
 	bcdev->psy_list[PSY_TYPE_BATTERY].opcode_get = BC_BATTERY_STATUS_GET;
 	bcdev->psy_list[PSY_TYPE_BATTERY].opcode_set = BC_BATTERY_STATUS_SET;
 	bcdev->psy_list[PSY_TYPE_USB].map = usb_prop_map;
