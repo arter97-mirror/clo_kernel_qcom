@@ -142,6 +142,7 @@ int hab_stat_store_rx_pending(const char *buf, int size)
 			pchan->rx_pending_sz_max = new_limit;
 
 			hab_pchan_put(pchan);
+			ret = 0;
 		}
 	} else if (!strcmp(cmd, "vchan_rx_pending_cnt")) {
 		ret = kstrtoul(p, KSTRTOUL_BASE_DECIMAL, &val);
