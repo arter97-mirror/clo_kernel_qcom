@@ -161,5 +161,6 @@ static void __exit bhs_irq_module_exit(void)
 
 module_init(bhs_irq_module_init);
 module_exit(bhs_irq_module_exit);
+MODULE_SOFTDEP("pre: qcom-ipcc");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Standalone IPCC IRQ control module for BHS SMP2P and GLINK");
