@@ -44,6 +44,8 @@
 #define BC_BATTERY_STATUS_SET		0x31
 #define BC_USB_STATUS_GET(port_id)	(0x32 | (port_id) << 16)
 #define BC_USB_STATUS_SET(port_id)	(0x33 | (port_id) << 16)
+#define BC_USB2_STATUS_GET		0xC0
+#define BC_USB2_STATUS_SET		0xC1
 #define BC_WLS_STATUS_GET		0x34
 #define BC_WLS_STATUS_SET		0x35
 #define BC_SHIP_MODE_REQ_SET		0x36
@@ -725,6 +727,22 @@ static bool validate_message(struct battery_chg_dev *bcdev,
 	return true;
 }
 
+/*
+ * Mahua uses opcodes BC_USB2_STATUS_GET/SET for the second USB port
+ * instead of BC_USB_STATUS_GET/SET(USB_2_PORT_ID). Normalizing here keeps
+ * each switch below to a single case label regardless of target, so this
+ * mapping doesn't add a branch to every switch that dispatches on opcode.
+ */
+static inline u32 normalize_usb2_opcode(u32 opcode)
+{
+	if (opcode == BC_USB_STATUS_GET(USB_2_PORT_ID))
+		return BC_USB2_STATUS_GET;
+	if (opcode == BC_USB_STATUS_SET(USB_2_PORT_ID))
+		return BC_USB2_STATUS_SET;
+
+	return opcode;
+}
+
 static bool handle_battery_info(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -758,8 +776,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	struct wireless_fw_get_version_resp *fw_ver_msg;
 	struct psy_state *pst;
 	bool ack_set = false;
+	u32 opcode = normalize_usb2_opcode(resp_msg->hdr.opcode);
 
-	switch (resp_msg->hdr.opcode) {
+	switch (opcode) {
 	case BC_BATTERY_INFORMATION_GET:
 		if (handle_battery_info(bcdev, data, len))
 			ack_set = true;
@@ -793,7 +812,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		break;
-	case BC_USB_STATUS_GET(USB_2_PORT_ID):
+	case BC_USB2_STATUS_GET:
 		if (bcdev->num_usb_ports < 2) {
 			pr_debug("opcode: %u for missing USB_2 port\n",
 					resp_msg->hdr.opcode);
@@ -816,7 +835,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		break;
-	case BC_USB_STATUS_SET(USB_2_PORT_ID):
+	case BC_USB2_STATUS_SET:
 		if (bcdev->num_usb_ports < 2) {
 			pr_debug("opcode: %u for missing USB_2 port\n",
 					resp_msg->hdr.opcode);
@@ -1117,7 +1136,7 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		return;
 	}
 
-	switch (notification) {
+	switch (normalize_usb2_opcode(notification)) {
 	case BC_BATTERY_STATUS_GET:
 	case BC_GENERIC_NOTIFY:
 		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
@@ -1129,7 +1148,7 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
 		schedule_work(&bcdev->usb_type_work);
 		break;
-	case BC_USB_STATUS_GET(USB_2_PORT_ID):
+	case BC_USB2_STATUS_GET:
 		if (bcdev->num_usb_ports < 2) {
 			pr_debug("notification: %u for missing USB_2 port\n",
 					notification);
@@ -3064,6 +3083,18 @@ static int register_extcon_conn_type(struct battery_chg_dev *bcdev)
 	return rc;
 }
 
+static void set_usb2_opcode(struct battery_chg_dev *bcdev,
+				struct device_node *np)
+{
+	if (of_device_is_compatible(np, "qcom,mahua-battery-charger")) {
+		bcdev->psy_list[PSY_TYPE_USB_2].opcode_get = BC_USB2_STATUS_GET;
+		bcdev->psy_list[PSY_TYPE_USB_2].opcode_set = BC_USB2_STATUS_SET;
+	} else {
+		bcdev->psy_list[PSY_TYPE_USB_2].opcode_get = BC_USB_STATUS_GET(USB_2_PORT_ID);
+		bcdev->psy_list[PSY_TYPE_USB_2].opcode_set = BC_USB_STATUS_SET(USB_2_PORT_ID);
+	}
+}
+
 static int battery_chg_probe(struct platform_device *pdev)
 {
 	struct battery_chg_dev *bcdev;
@@ -3109,8 +3140,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	if (bcdev->num_usb_ports == 2) {
 		bcdev->psy_list[PSY_TYPE_USB_2].map = usb_prop_map;
 		bcdev->psy_list[PSY_TYPE_USB_2].prop_count = USB_PROP_MAX;
-		bcdev->psy_list[PSY_TYPE_USB_2].opcode_get = BC_USB_STATUS_GET(USB_2_PORT_ID);
-		bcdev->psy_list[PSY_TYPE_USB_2].opcode_set = BC_USB_STATUS_SET(USB_2_PORT_ID);
+		set_usb2_opcode(bcdev, dev->of_node);
 	}
 
 	for (i = 0; i < PSY_TYPE_MAX; i++) {
@@ -3322,6 +3352,11 @@ static struct battery_charger_config canoe_config = {
 	.batt_psy_desc = &batt_psy_desc,
 };
 
+static struct battery_charger_config mahua_config = {
+	.opcode = BC_SHUTDOWN_NOTIFY_V2,
+	.batt_psy_desc = &x1e80100_batt_psy_desc,
+};
+
 static struct battery_charger_config x1e80100_config = {
 	.opcode = BC_SHUTDOWN_NOTIFY,
 	.batt_psy_desc = &x1e80100_batt_psy_desc,
@@ -3331,6 +3366,7 @@ static const struct of_device_id battery_chg_match_table[] = {
 	{ .compatible = "qcom,battery-charger", .data = (void *)&default_config},
 	{ .compatible = "qcom,pmw6100-battery-charger", .data = (void *)&default_config},
 	{ .compatible = "qcom,canoe-battery-charger", .data = (void *)&canoe_config},
+	{ .compatible = "qcom,mahua-battery-charger", .data = (void *)&mahua_config},
 	{ .compatible = "qcom,x1e80100-battery-charger", .data = (void *)&x1e80100_config},
 	{}
 };
