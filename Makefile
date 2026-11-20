@@ -1254,6 +1254,7 @@ endif
 
 # ---------------------------------------------------------------------------
 # Devicetree files
+ifeq ($(MXR_KERNEL),0)
 ifndef CONFIG_ARCH_MXR
 ifeq ($(KBUILD_EXTMOD),)
 ifneq ($(wildcard $(srctree)/arch/$(SRCARCH)/boot/dts/),)
@@ -1308,7 +1309,7 @@ dt_binding_check: scripts_dtc
 	$(Q)$(MAKE) $(build)=Documentation/devicetree/bindings
 
 endif
-
+endif
 ifeq ($(KBUILD_EXTMOD),)
 
 build-dir	:= .
