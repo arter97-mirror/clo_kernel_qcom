@@ -104,7 +104,8 @@ def _generate_ddk_target(
 
     for config, modules in module_map.items():
         for obj in modules:
-            if config_fragment.get(config) in ["y", "m"]:
+            target_enabled = obj.target_variants == None or target_variant in obj.target_variants
+            if target_enabled and config_fragment.get(config) in ["y", "m"]:
                 matched_configurations.append(obj)
                 module_names[obj.name] = "{}/{}".format(target_variant, obj.name)
             else:
@@ -193,6 +194,7 @@ def create_module_registry():
             lib_deps = None,
             hook_deps = None,
             includes = None,
+            target_variants = None,
             **kwargs):
         """Register a module with the registry.
 
@@ -242,6 +244,8 @@ def create_module_registry():
             A "target_variant_" prefix is added for each dependency before
             passing to ddk_module() (See _generate_ddk_target()).
           includes: See ddk_module() documentation.
+          target_variants: Optional list of target/variant names allowed to build
+            this module, e.g. ["shikra_perf"]. None permits every target/variant.
           **kwargs: Additional ddk_module() arguments. See ddk_module() documentation.
         """
         if not module_map.get(config):
@@ -256,6 +260,7 @@ def create_module_registry():
             lib_deps = lib_deps or [],
             hook_deps = hook_deps or [],
             includes = includes,
+            target_variants = target_variants,
             extra_args = kwargs,
         ))
 

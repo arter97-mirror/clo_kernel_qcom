@@ -64,6 +64,7 @@ shikra_perf_config = {
     "CONFIG_HVC_GUNYAH": "m",
     "CONFIG_HVC_GUNYAH_CONSOLE": "n",
     "CONFIG_HWSPINLOCK_QCOM": "m",
+    "CONFIG_I2C_CHARDEV": "m",
     "CONFIG_I2C_MSM_GENI": "m",
     "CONFIG_INPUT_PM8941_PWRKEY": "m",
     "CONFIG_INPUT_TOUCHSCREEN": "y",

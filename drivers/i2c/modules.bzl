@@ -1,5 +1,16 @@
 def register_modules(registry):
     registry.register(
+        name = "drivers/i2c/i2c-dev",
+        out = "i2c-dev.ko",
+        config = "CONFIG_I2C_CHARDEV",
+        srcs = [
+            "drivers/i2c/i2c-dev.c",
+        ],
+        # Consolidate already provides i2c-dev in its base kernel.
+        target_variants = ["shikra_perf"],
+    )
+
+    registry.register(
         name = "drivers/i2c/i2c-mux",
         out = "i2c-mux.ko",
         config = "CONFIG_I2C_MUX",
