@@ -5595,6 +5595,8 @@ read_again:
 		if (unlikely(status & dma_own))
 			break;
 
+		dma_rmb();
+
 		next_entry = STMMAC_NEXT_ENTRY(rx_q->cur_rx,
 					       priv->dma_conf.dma_rx_size);
 		if (unlikely(next_entry == rx_q->dirty_rx))
