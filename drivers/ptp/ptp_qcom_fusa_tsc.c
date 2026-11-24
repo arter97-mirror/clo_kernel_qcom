@@ -41,10 +41,10 @@ static void qcom_tsc_clear_lockstep_fault(struct qcom_ptp_tsc *timer)
 
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
 	regval |= BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
 
 	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
 }
 
 static void qcom_tsc_clear_timer_fault(struct qcom_ptp_tsc *timer, int idx)
@@ -54,12 +54,12 @@ static void qcom_tsc_clear_timer_fault(struct qcom_ptp_tsc *timer, int idx)
 	cfg = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG));
 
 	cfg |= BIT(31);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG),
-			   cfg, BIT(31));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx,
+			   TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
 
 	cfg &= ~BIT(31);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx, TSCSS_TSC_TIMER_CFG),
-			   cfg, BIT(31));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, idx,
+			   TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
 }
 
 void qcom_tsc_notify_fault(struct qcom_ptp_tsc *timer, u32 fault)
@@ -161,7 +161,7 @@ static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
 	/* Disable the TSC counter. */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
 
 	/* Initiate the counter with known value.(0x11111111) */
 	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
@@ -171,7 +171,8 @@ static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval &= ~(GENMASK(11, 8));
 	regval |= (0x1 << 8);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, GENMASK(11, 8));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval,
+			   GENMASK(11, 8));
 
 	/* Write the STEP_INCR once. */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
