@@ -33,6 +33,9 @@ static void tsc_uevent_work_fn(struct work_struct *w)
 	ret = kobject_uevent_env(&uw->dev->kobj, KOBJ_CHANGE, envp);
 	if (ret)
 		pr_err("Failed to send fault uevent: %d\n", ret);
+
+	pr_err("fatal FUSA fault - releasing TSC driver\n");
+	device_release_driver(uw->dev);
 }
 
 static void qcom_tsc_clear_lockstep_fault(struct qcom_ptp_tsc *timer)
@@ -149,6 +152,7 @@ static irqreturn_t qcom_fusa_tsc_irq_handler(int irq, void *data)
 
 out:
 	pr_err("FUSA: tsc_fault=0x%08x\n", fault);
+
 	qcom_tsc_notify_fault(timer, fault);
 
 	return IRQ_HANDLED;
@@ -258,6 +262,6 @@ void ptp_qcom_fusa_tsc_exit(struct platform_device *tsc_pdev)
 	if (timer->fusa_irq > 0)
 		disable_irq(timer->fusa_irq);
 
-	if (timer->fault_uevent)
+	if (timer->fault_uevent && current_work() != &timer->fault_uevent->work)
 		cancel_work_sync(&timer->fault_uevent->work);
 }
