@@ -16,12 +16,15 @@
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_irq.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/ptp_clock_kernel.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 
 /* Register offset definitions */
 #define TSCSS_TSC_CONTROL_CNTCR			0x0
@@ -108,6 +111,8 @@
 #define TSC_FAULT_TIMER_PULSE_WIDTH		BIT(9)
 #define TSC_FAULT_TIMER_LOCKSTEP_PULSEGEN	BIT(10)
 
+struct tsc_fault_uevent;
+
 struct qcom_etu_slice {
 	char name[10];
 	struct ptp_clock *ptp_clock;
@@ -148,10 +153,16 @@ struct qcom_ptp_tsc {
 	bool frame_pulse_gen;
 	struct mutex reg_lock;
 	struct delayed_work tsc_preload_poll_work;
+	struct tsc_fault_uevent *fault_uevent;
 	u32 configured_slice_mask;
+	int fusa_irq;
 };
 
 void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask);
 
+void qcom_tsc_notify_fault(struct qcom_ptp_tsc *timer, u32 fault_mask);
+
 int ptp_qcom_fusa_tsc_init(struct platform_device *tsc_pdev);
+void ptp_qcom_fusa_tsc_exit(struct platform_device *tsc_pdev);
+
 #endif
