@@ -36,6 +36,9 @@
 #define PIPE_UTMI_CLK_SEL			BIT(0)
 #define PIPE3_PHYSTATUS_SW			BIT(3)
 #define PIPE_UTMI_CLK_DIS			BIT(8)
+#define PIPE_1_UTMI_CLK_SEL			BIT(16)
+#define PIPE3_1_PHYSTATUS_SW			BIT(19)
+#define PIPE_1_UTMI_CLK_DIS			BIT(24)
 
 #define PWR_EVNT_LPM_IN_L2_MASK			BIT(4)
 #define PWR_EVNT_LPM_OUT_L2_MASK		BIT(5)
@@ -76,9 +79,16 @@ struct dwc3_qcom {
 	struct platform_device	*dwc3;
 	struct clk		**clks;
 	int			num_clocks;
+
+	struct clk		*core_clk;
+	long			core_clk_rate;
+
 	struct reset_control	*resets;
 	struct dwc3_qcom_port	ports[DWC3_QCOM_MAX_PORTS];
 	u8			num_ports;
+
+	/* VBUS regulator for host mode */
+	struct regulator	*vbus_reg[DWC3_QCOM_MAX_PORTS];
 
 	struct extcon_dev	*edev;
 	struct extcon_dev	*host_edev;
@@ -90,6 +100,8 @@ struct dwc3_qcom {
 	bool			pm_suspended;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
+	unsigned int is_mp;
+	bool			use_eusb2_phy;
 };
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
@@ -327,6 +339,8 @@ static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, i
 	 * FIXME: Fix this layering violation.
 	 */
 	hcd = platform_get_drvdata(dwc->xhci);
+	if (!hcd)
+		return USB_SPEED_UNKNOWN;
 
 #ifdef CONFIG_USB
 	udev = usb_hub_find_child(hcd->self.root_hub, port_index + 1);
@@ -364,20 +378,13 @@ static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
 {
 	dwc3_qcom_disable_wakeup_irq(port->qusb2_phy_irq);
 
-	if (port->usb2_speed == USB_SPEED_LOW) {
-		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
-	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
-			(port->usb2_speed == USB_SPEED_FULL)) {
-		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
-	} else {
-		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
-		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
-	}
+	dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+	dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
 
 	dwc3_qcom_disable_wakeup_irq(port->ss_phy_irq);
 }
 
-static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
+static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom *qcom, struct dwc3_qcom_port *port)
 {
 	dwc3_qcom_enable_wakeup_irq(port->qusb2_phy_irq, 0);
 
@@ -391,18 +398,48 @@ static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
 	 */
 
 	if (port->usb2_speed == USB_SPEED_LOW) {
-		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+		/*
+		 * According to eUSB2 spec, eDP line will be pulled high for remote
+		 * wakeup scenario for LS connected device in host mode. On disconnect
+		 * during bus-suspend case, irrespective of the speed of the connected
+		 * device, both eDM and eDP line will be pulled high (XeSE1).
+		 */
+		if (qcom->use_eusb2_phy) {
+			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+						    IRQ_TYPE_EDGE_RISING);
+			dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+						    IRQ_TYPE_EDGE_RISING);
+		} else
+			dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
 					    IRQ_TYPE_EDGE_FALLING);
+
 	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
 			(port->usb2_speed == USB_SPEED_FULL)) {
-		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+		/*
+		 * According to eUSB2 spec, eDM line will be pulled high for remote
+		 * f_pro
+		 * wakeup scenario for HS/FS connected device in host mode. On disconnect
+		 * during bus-suspend case, irrespective of the speed of the connected
+		 * device, both eDM and eDP line will be pulled high (XeSE1).
+		 */
+		if (qcom->use_eusb2_phy) {
+			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+						    IRQ_TYPE_EDGE_RISING);
+			dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+						    IRQ_TYPE_EDGE_RISING);
+		} else {
+			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
 					    IRQ_TYPE_EDGE_FALLING);
+		}
+
 	} else {
 		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
 					    IRQ_TYPE_EDGE_RISING);
 		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
 					    IRQ_TYPE_EDGE_RISING);
 	}
+
+
 
 	dwc3_qcom_enable_wakeup_irq(port->ss_phy_irq, 0);
 }
@@ -420,7 +457,32 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 	int i;
 
 	for (i = 0; i < qcom->num_ports; i++)
-		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+		dwc3_qcom_enable_port_interrupts(qcom, &qcom->ports[i]);
+}
+
+static void dwc3_qcom_vbus_regulator_enable(struct dwc3_qcom *qcom, bool on)
+{
+	int i, ret;
+
+	for (i = 0; i < DWC3_QCOM_MAX_PORTS; i++) {
+		if (qcom->vbus_reg[i]) {
+			if (on) {
+				ret = regulator_enable(qcom->vbus_reg[i]);
+				if (ret) {
+					dev_err(qcom->dev,
+						"Failed to enable vbus_reg[%d], ret= %d\n"
+											, i, ret);
+				}
+			} else {
+				ret = regulator_disable(qcom->vbus_reg[i]);
+				if (ret) {
+					dev_err(qcom->dev,
+						"Failed to disable vbus_reg[%d], ret= %d\n"
+											, i, ret);
+				}
+			}
+		}
+	}
 }
 
 static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
@@ -440,6 +502,9 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	for (i = qcom->num_clocks - 1; i >= 0; i--)
 		clk_disable_unprepare(qcom->clks[i]);
 
+	clk_set_rate(qcom->core_clk, 19200000);
+	clk_disable_unprepare(qcom->core_clk);
+
 	ret = dwc3_qcom_interconnect_disable(qcom);
 	if (ret)
 		dev_warn(qcom->dev, "failed to disable interconnect: %d\n", ret);
@@ -454,6 +519,9 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		dwc3_qcom_enable_interrupts(qcom);
 	}
 
+	if (!wakeup)
+		dwc3_qcom_vbus_regulator_enable(qcom, false);
+
 	qcom->is_suspended = true;
 
 	return 0;
@@ -467,6 +535,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
+	if (!wakeup)
+		dwc3_qcom_vbus_regulator_enable(qcom, true);
+
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
@@ -478,6 +549,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 			return ret;
 		}
 	}
+
+	clk_set_rate(qcom->core_clk, qcom->core_clk_rate);
+	clk_prepare_enable(qcom->core_clk);
 
 	ret = dwc3_qcom_interconnect_enable(qcom);
 	if (ret)
@@ -529,6 +603,20 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
 
 	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
+	if (qcom->is_mp) {
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+			  PIPE_1_UTMI_CLK_DIS);
+
+		usleep_range(100, 1000);
+
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					PIPE_1_UTMI_CLK_SEL | PIPE3_1_PHYSTATUS_SW);
+
+		usleep_range(100, 1000);
+
+		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+					PIPE_1_UTMI_CLK_DIS);
+	}
 }
 
 static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
@@ -619,7 +707,7 @@ static int dwc3_qcom_find_num_ports(struct platform_device *pdev)
 	int port_num;
 	int irq;
 
-	irq = platform_get_irq_byname_optional(pdev, "dp_hs_phy_1");
+	irq = platform_get_irq_byname_optional(pdev, "dp_hs_phy_2");
 	if (irq <= 0)
 		return 1;
 
@@ -730,6 +818,39 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	return ret;
 }
 
+static int dwc3_qcom_vbus_regulator_get(struct dwc3_qcom *qcom)
+{
+	char	regulator_name[20];
+	int	i;
+
+	qcom->vbus_reg[0] = devm_regulator_get_optional(qcom->dev, "vbus_dwc3");
+	if (!IS_ERR(qcom->vbus_reg[0]))
+		return 0;
+
+	/* regulators may not be ready, so retry again later */
+	if (PTR_ERR(qcom->vbus_reg[0]) == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+
+	qcom->vbus_reg[0] = NULL;
+
+	/* If the vbus_dwc3 regulator is not obtained,
+	 * proceed to check for vbus_dwc3_* regulators
+	 */
+	for (i = 0; i < DWC3_QCOM_MAX_PORTS; i++) {
+		snprintf(regulator_name, sizeof(regulator_name),
+							"vbus_dwc3_%d", i);
+		qcom->vbus_reg[i] = devm_regulator_get_optional(
+						qcom->dev, regulator_name);
+		if (IS_ERR(qcom->vbus_reg[i])) {
+			/* regulators may not be ready, so retry again later */
+			if (PTR_ERR(qcom->vbus_reg[i]) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			qcom->vbus_reg[i] = NULL;
+		}
+	}
+	return 0;
+}
+
 static int dwc3_qcom_probe(struct platform_device *pdev)
 {
 	struct device_node	*np = pdev->dev.of_node;
@@ -772,6 +893,22 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	qcom->core_clk = devm_clk_get(qcom->dev, "core");
+	if (IS_ERR(qcom->core_clk)) {
+		dev_err(qcom->dev, "failed to get core_clk\n");
+				ret = PTR_ERR(qcom->core_clk);
+		return ret;
+	}
+
+	qcom->core_clk_rate = clk_round_rate(qcom->core_clk,
+						qcom->core_clk_rate);
+
+	ret = clk_set_rate(qcom->core_clk, qcom->core_clk_rate);
+	if (ret)
+		dev_err(qcom->dev, "fail to set core_clk freq:%d\n", ret);
+
+	clk_prepare_enable(qcom->core_clk);
+
 	qcom->qscratch_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(qcom->qscratch_base)) {
 		ret = PTR_ERR(qcom->qscratch_base);
@@ -788,6 +925,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 * Disable pipe_clk requirement if specified. Used when dwc3
 	 * operates without SSPHY and only HS/FS/LS modes are supported.
 	 */
+	qcom->is_mp = (uintptr_t)of_device_get_match_data(dev);
 	ignore_pipe_clk = device_property_read_bool(dev,
 				"qcom,select-utmi-as-pipe-clk");
 	if (ignore_pipe_clk)
@@ -814,6 +952,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret)
 		goto interconnect_exit;
 
+	ret = dwc3_qcom_vbus_regulator_get(qcom);
+	if (ret)
+		goto interconnect_exit;
+
+	dwc3_qcom_vbus_regulator_enable(qcom, true);
+
+	qcom->use_eusb2_phy = of_property_read_bool(dev->of_node, "qcom,use-eusb2-phy");
 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
 	device_init_wakeup(&pdev->dev, wakeup_source);
 	device_init_wakeup(&qcom->dwc3->dev, wakeup_source);
@@ -855,6 +1000,8 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	qcom->num_clocks = 0;
 
 	dwc3_qcom_interconnect_exit(qcom);
+	dwc3_qcom_vbus_regulator_enable(qcom, false);
+
 	pm_runtime_allow(dev);
 	pm_runtime_disable(dev);
 }
@@ -910,7 +1057,8 @@ static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
 };
 
 static const struct of_device_id dwc3_qcom_of_match[] = {
-	{ .compatible = "qcom,dwc3-mp" },
+	{ .compatible = "qcom,dwc3-mp", .data = (void *)0UL },
+	{ .compatible = "qcom,x1e80100-dwc3-mp", .data = (void *)1UL },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, dwc3_qcom_of_match);

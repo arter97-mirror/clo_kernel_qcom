@@ -1487,7 +1487,7 @@ int dwc3_core_stop_hw_active_transfers(struct dwc3 *dwc)
 
 	for (i = 0; i < DWC3_ENDPOINTS_NUM; i++)
 		if (mdwc->hw_eps[i].mode == USB_EP_GSI)
-			dwc3_core_stop_active_transfer(dwc->eps[i], true);
+			dwc3_core_stop_active_transfer(dwc->eps[i], false);
 
 	return 0;
 }
@@ -2600,7 +2600,10 @@ static void gsi_set_clear_dbell(struct usb_ep *ep,
 /**
  * Performs necessary checks before stopping GSI channels
  *
- * @usb_ep - pointer to usb_ep instance to access DWC3 regs
+ * @mdwc - pointer to dwc3_msm instance to access DWC3 regs
+ *
+ * Busy-waits only (never sleeps): also called from kretprobe entry-handler
+ * context via handle_gsi_clear_db(), which cannot block.
  */
 static bool gsi_check_ready_to_suspend(struct dwc3_msm *mdwc)
 {
@@ -2613,6 +2616,7 @@ static bool gsi_check_ready_to_suspend(struct dwc3_msm *mdwc)
 			"Unable to suspend GSI ch. WR_CTRL_STATE != 0\n");
 			return false;
 		}
+		udelay(10);
 	}
 
 	return true;
@@ -2740,7 +2744,7 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		 * knows about the DEP flags for GSI based EPs.
 		 */
 		spin_lock_irqsave(&dwc->lock, flags);
-		dwc3_core_stop_active_transfer(dep, true);
+		dwc3_core_stop_active_transfer(dep, false);
 		spin_unlock_irqrestore(&dwc->lock, flags);
 		ret = ep->ops->disable(ep);
 		break;
@@ -3604,6 +3608,20 @@ static void handle_gsi_clear_db(struct dwc3 *dwc)
 		dwc3_msm_write_reg_field(mdwc->base,
 			GSI_GENERAL_CFG_REG(mdwc->gsi_reg),
 			BLOCK_GSI_WR_GO_MASK, true);
+		/*
+		 * Unlike the negotiated-suspend path (GSI_EP_OP_CHECK_FOR_SUSPEND
+		 * in usb_gsi_ep_op(), which aborts and re-arms the doorbell on a
+		 * false return), this runs during hard teardown: the caller
+		 * unconditionally proceeds to stop HW transfers and clear the GSI
+		 * event buffers right after, with no option to retry later. Leaving
+		 * GSI_EN set here would only mean GSI stays enabled while the rest
+		 * of teardown pulls the event buffers out from under it, so clear
+		 * it anyway on timeout and rely on the error log to flag the
+		 * anomaly for debugging.
+		 */
+		if (!gsi_check_ready_to_suspend(mdwc))
+			dev_err(mdwc->dev,
+				"clear_db: GSI wr ctrl not idle, clearing GSI_EN anyway\n");
 		dwc3_msm_write_reg_field(mdwc->base,
 			GSI_GENERAL_CFG_REG(mdwc->gsi_reg),
 			GSI_EN_MASK, 0);
@@ -6181,7 +6199,7 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 		return -EAGAIN;
 	}
 
-	dev_dbg(dev, "lanes %d, connect %d\n", lanes, dp_connected);
+	dev_info(dev, " Set dp mode : lanes %d, connect %d\n", lanes, dp_connected);
 	/* flush any pending work */
 	flush_work(&mdwc->resume_work);
 	flush_workqueue(mdwc->sm_usb_wq);
@@ -6228,12 +6246,6 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 
 	dbg_log_string("Set DP lanes:%d refcnt:%d\n", lanes, mdwc->refcnt_dp_usb);
 
-	ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
-	if (ret) {
-		dev_err(dev, "failed to setup retimer to DP: %d\n", ret);
-		return ret;
-	}
-
 	if (lanes == 2) {
 		if (!mdwc->in_host_mode) {
 			msleep(20);
@@ -6243,6 +6255,12 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 			 * DP Altmode driver has retry mechanism we return -EAGAIN or -EBUSY.
 			 */
 			return -EAGAIN;
+		}
+
+		ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
+		if (ret) {
+			dev_err(dev, "failed to setup retimer to DP for 2 lane: %d\n", ret);
+			return ret;
 		}
 
 		mutex_lock(&mdwc->role_switch_mutex);
@@ -6263,6 +6281,12 @@ int dwc3_msm_set_dp_mode(struct device *dev, bool dp_connected, int lanes, int o
 	/* flush any pending work */
 	flush_work(&mdwc->resume_work);
 	flush_workqueue(mdwc->sm_usb_wq);
+
+	ret = dwc3_msm_altmode_enable_dp(mdwc, svid, pin_assign, hpd_state, hpd_irq);
+	if (ret) {
+		dev_err(dev, "failed to setup retimer to DP for 4 lane: %d\n", ret);
+		return ret;
+	}
 
 	mutex_lock(&mdwc->role_switch_mutex);
 	mdwc->dp_state = DP_4_LANE;
@@ -6567,7 +6591,8 @@ static int dwc3_msm_dwc3_notify(struct notifier_block *nb, unsigned long action,
 		 * same mutex.
 		 */
 		cancel_work_sync(&mdwc->resume_work);
-		cancel_work_sync(&mdwc->sm_work);
+		if (current_work() != &mdwc->sm_work)
+			cancel_work_sync(&mdwc->sm_work);
 
 		/* 5. Re-enable interrupts */
 		for (i = 0; i < USB_MAX_IRQ; i++) {
@@ -8136,7 +8161,8 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		 * as the notify_disconnect() callback to the QMP
 		 * PHY will power down the PIPE clock.
 		 */
-		dwc3_msm_switch_utmi(mdwc, true);
+		if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER)
+			dwc3_msm_switch_utmi(mdwc, true);
 		if (dwc3_msm_check_usbphy_flags(mdwc->ss_phy, PHY_HOST_MODE)) {
 			usb_phy_notify_disconnect(mdwc->ss_phy,
 					USB_SPEED_SUPER);
@@ -8152,7 +8178,9 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 
 		pr_err("softconnect=%d\n", dwc->softconnect);
 
-		dwc3_msm_switch_utmi(mdwc, false);
+		if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER)
+			dwc3_msm_switch_utmi(mdwc, false);
+
 		dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, PHY_HOST_MODE);
 
 		dwc3_msm_write_reg_field(mdwc->base, DWC3_GUSB3PIPECTL(0),
