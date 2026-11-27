@@ -123,6 +123,13 @@ static void qcom_xpcs_write(struct dw_xpcs_qcom *qxpcs, u32 reg, u16 val)
 	writel(val, qxpcs->addr + reg);
 }
 
+static inline void qcom_xpcs_fusa_suppress(struct dw_xpcs_qcom *qxpcs)
+{
+	qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_DISABLE, 0x1);
+	qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR0, 0x0);
+	qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR1, 0x0);
+}
+
 static int qcom_xpcs_poll_reset(struct dw_xpcs_qcom *qxpcs, unsigned int offset,
 				unsigned int field)
 {
@@ -346,6 +353,10 @@ static int qcom_xpcs_usxgmii_read_intr_status(struct dw_xpcs_qcom *qxpcs)
 		mmd_ctrl = qcom_xpcs_reset_usxgmii(qxpcs);
 		if (mmd_ctrl < 0)
 			dev_err(qxpcs->dev, "Failed to reset USXGMII\n");
+		else if (qxpcs->pcs_fusa_intr > 0) {
+			qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_DISABLE, 0x0);
+			qxpcs->pcs_fusa_error_count = 0;
+		}
 
 		return mmd_ctrl;
 	}
@@ -616,14 +627,20 @@ irqreturn_t qcom_xpcs_fusa_isr(int irq, void *dev_data)
 	switch (qxpcs->phy_interface) {
 	case PHY_INTERFACE_MODE_USXGMII:
 		remotelinksts = qcom_xpcs_read(qxpcs, DW_SR_MII_MMD_STS);
-		if (!(remotelinksts & DW_SR_MII_STS_LINK_STS))
+		if (!(remotelinksts & DW_SR_MII_STS_LINK_STS)) {
+			qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR0, 0x0);
+			qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR1, 0x0);
 			return IRQ_NONE;
+		}
 		fallthrough;
 	case PHY_INTERFACE_MODE_10GBASER:
 	case PHY_INTERFACE_MODE_5GBASER:
 		linksts = qcom_xpcs_read(qxpcs, DW_SR_MII_PCS_STS1);
-		if (!(linksts & DW_SR_XS_PCS_STS1))
+		if (!(linksts & DW_SR_XS_PCS_STS1)) {
+			qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR0, 0x0);
+			qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR1, 0x0);
 			return IRQ_NONE;
+		}
 	}
 
 	if (ret > 0) {
@@ -631,6 +648,7 @@ irqreturn_t qcom_xpcs_fusa_isr(int irq, void *dev_data)
 		qxpcs->pcs_fusa_error_count++;
 		schedule_work(&qxpcs->uevent_work);
 		qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR0, 0x0);
+		qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_UE_INTR1, 0x0);
 		return IRQ_HANDLED;
 	}
 
@@ -644,7 +662,7 @@ static int qcom_xpcs_fusa_intr_enable(struct dw_xpcs_qcom *qxpcs)
 	ret = request_irq(qxpcs->pcs_fusa_intr, qcom_xpcs_fusa_isr,
 			  IRQF_SHARED, "xpcs-fusa", qxpcs);
 	if (ret)
-		dev_err(qxpcs->dev, "Unable to register XPCS IRQ %d\n",
+		dev_err(qxpcs->dev, "Unable to register XPCS FUSA IRQ %d\n",
 			qxpcs->pcs_fusa_intr);
 
 	return ret;
@@ -702,6 +720,9 @@ static int qcom_xpcs_pre_init(struct phylink_pcs *pcs)
 	/* Loopback RX clock if MAC requires it */
 	if (pcs->rxc_always_on)
 		qcom_xpcs_loopback(qxpcs, true);
+
+	if (qxpcs->pcs_fusa_intr > 0)
+		qcom_xpcs_fusa_suppress(qxpcs);
 
 	return 0;
 }
@@ -792,7 +813,7 @@ int qcom_xpcs_link_up_usxgmii(struct dw_xpcs_qcom *qxpcs, int speed)
 	if (mmd_ctrl < 0)
 		goto out;
 
-	if (qxpcs->pcs_fusa_intr) {
+	if (qxpcs->pcs_fusa_intr > 0) {
 		/* enable PCS FUSA only when link is up */
 		qcom_xpcs_write(qxpcs, DW_VR_XS_PCS_SFTY_DISABLE, 0x0);
 		/* Reset Fusa Error for all Link down/up */
