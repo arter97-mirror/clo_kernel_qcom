@@ -375,6 +375,7 @@ bool stmmac_eee_init(struct stmmac_priv *priv);
 int stmmac_reinit_queues(struct net_device *dev, u32 rx_cnt, u32 tx_cnt);
 int stmmac_reinit_ringparam(struct net_device *dev, u32 rx_size, u32 tx_size);
 int stmmac_bus_clks_config(struct stmmac_priv *priv, bool enabled);
+bool stmmac_hw_accessible(struct stmmac_priv *priv);
 void stmmac_fpe_handshake(struct stmmac_priv *priv, bool enable);
 void stmmac_global_err(struct stmmac_priv *priv);
 void stmmac_handle_switch_reset(struct stmmac_priv *priv);
