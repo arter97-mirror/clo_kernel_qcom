@@ -48,6 +48,7 @@ static const char * const qrtr_ctrl_pkt_strings[] = {
 	[QRTR_TYPE_PING]	= "ping",
 	[QRTR_TYPE_NEW_LOOKUP]	= "new-lookup",
 	[QRTR_TYPE_DEL_LOOKUP]	= "del-lookup",
+	[QRTR_TYPE_DEL_PROC]	= "del-proc",
 };
 
 struct qrtr_server_filter {
@@ -732,6 +733,7 @@ static void qrtr_ns_worker(struct kthread_work *work)
 		case QRTR_TYPE_EXIT:
 		case QRTR_TYPE_PING:
 		case QRTR_TYPE_RESUME_TX:
+		case QRTR_TYPE_DEL_PROC:
 			break;
 		case QRTR_TYPE_NEW_LOOKUP:
 			ret = ctrl_cmd_new_lookup(&sq,

@@ -111,41 +111,33 @@ int msm_minidump_clear_headers(const struct md_region *entry)
 	struct elfhdr *hdr = minidump_elfheader.ehdr;
 	struct elf_shdr *shdr = NULL, *tshdr = NULL;
 	struct elf_phdr *phdr = NULL, *tphdr = NULL;
-	int pidx, shidx, strln, i;
-	char *shname;
+	int pidx, shidx = 0, strln, i;
+	char *shname = NULL;
 	u64 esize;
 
 	esize = entry->size;
-	for (i = 0; i < hdr->e_phnum; i++) {
-		phdr = elf_program(hdr, i);
-		if ((phdr->p_paddr == entry->phys_addr) &&
-			(phdr->p_memsz == entry->size))
-			break;
+	/* Match the name through the section paired with the program header. */
+	for (pidx = 0; pidx < hdr->e_phnum; pidx++) {
+		phdr = elf_program(hdr, pidx);
+		if (phdr->p_vaddr != entry->virt_addr ||
+		    phdr->p_paddr != entry->phys_addr ||
+		    phdr->p_memsz != entry->size)
+			continue;
 
-	}
-	if (i == hdr->e_phnum) {
-		printk_deferred("Cannot find entry in elf\n");
-		return -EINVAL;
-	}
-	pidx = i;
-
-	for (i = 0; i < hdr->e_shnum; i++) {
-		shdr = elf_section(hdr, i);
-		shname = elf_lookup_string(hdr, shdr->sh_name);
-		if (shname && !strcmp(shname, entry->name))
-			if ((shdr->sh_addr == entry->virt_addr) &&
-				(shdr->sh_size == entry->size))
+		for (shidx = 0; shidx < hdr->e_shnum; shidx++) {
+			shdr = elf_section(hdr, shidx);
+			shname = elf_lookup_string(hdr, shdr->sh_name);
+			if (shname && !strcmp(shname, entry->name) &&
+			    shdr->sh_addr == entry->virt_addr &&
+			    shdr->sh_size == entry->size &&
+			    shdr->sh_offset == phdr->p_offset)
 				break;
-
+		}
+		if (shidx < hdr->e_shnum)
+			break;
 	}
-	if (i == hdr->e_shnum) {
+	if (pidx == hdr->e_phnum) {
 		printk_deferred("Cannot find entry in elf\n");
-		return -EINVAL;
-	}
-	shidx = i;
-
-	if (shdr->sh_offset != phdr->p_offset) {
-		printk_deferred("Invalid entry details in elf, Minidump broken..\n");
 		return -EINVAL;
 	}
 
@@ -243,14 +235,27 @@ int msm_minidump_add_region(const struct md_region *entry)
 {
 	struct md_pending_region *pending_region;
 	unsigned long flags;
+	u32 ssid = MD_SS_HLOS_ID;
 	int ret;
 
 	if (validate_region(entry))
 		return -EINVAL;
 
+#ifdef CONFIG_QCOM_MINIDUMP_HLOS_ENCRYPTION
+	/* Keep pstore and ftrace readable while requesting HLOS encryption. */
+	if (!strcmp(entry->name, "KDMESG") ||
+	    !strcmp(entry->name, "KCONSOLE") ||
+	    !strcmp(entry->name, "KPMSG") ||
+	    !strcmp(entry->name, "KFTRACE"))
+		ssid = MD_SS_HLOS_NON_ENCR;
+#endif
+
 	/* Region adding should after init completes */
 	if (md_core.ops && smp_load_acquire(&md_init_done)) {
-		ret = md_core.ops->add_region(entry);
+		if (md_core.ops->add_region_ssid)
+			ret = md_core.ops->add_region_ssid(entry, ssid);
+		else
+			ret = md_core.ops->add_region(entry);
 	} else {
 		/* Local table not initialized
 		 * add to pending list, need free after initialized
@@ -270,6 +275,7 @@ int msm_minidump_add_region(const struct md_region *entry)
 			return -ENOMEM;
 		}
 		pending_region->entry = *entry;
+		pending_region->ssid = ssid;
 		list_add_tail(&pending_region->list, &pending_list);
 		ret = md_num_regions;
 		md_num_regions++;

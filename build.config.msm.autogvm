@@ -30,6 +30,37 @@ fi
 KERNEL_VENDOR_CMDLINE+=' bootconfig '
 
 ################################################################################
+## DTBO packing order
+# Defines the DTBO packing order used to generate dtbo.img.
+# Entries must match the androidboot.dtbo_idx=<N> values defined
+# in the corresponding device tree sources.
+# Used by merge_dtbs.sh only when DTBO_ORDER is specified.
+DTBO_ORDER=" \
+  lemans-gh-vm-la-flex-qam-ridesx-overlay.dtbo \
+  lemans-gh-vm-la-qam-ridesx-overlay.dtbo \
+  lemans-vm-la-overlay.dtbo \
+  lemans-vm-la-mt-overlay.dtbo \
+  sa8775p-sdp8-vm-la-overlay.dtbo \
+  sa8775p-sdp8-vm-la-mt-overlay.dtbo \
+  sa8255p-sdp8-vm-la-overlay.dtbo \
+  sa8255p-sdp8-vm-la-mt-overlay.dtbo \
+  monaco-gh-vm-la-qam-ridesx-overlay.dtbo \
+  monaco-vm-la-overlay.dtbo \
+  monaco-vm-la-mt-overlay.dtbo \
+  sa7255p-sdp8-vm-la-overlay.dtbo \
+  sa7255p-sdp8-vm-la-mt-overlay.dtbo \
+  sa7775p-sdp8-vm-la-mt-overlay.dtbo \
+  sa7775p-sdp8-vm-la-overlay.dtbo \
+  sa8797p-gunyah-vm-qam-overlay.dtbo \
+  sa8797p-sdp8-vm-la-overlay.dtbo \
+  sa8797p-sdp8-vm-la-mt-overlay.dtbo \
+  sa8797p-v2-sdp8-vm-la-overlay.dtbo \
+  sa8797p-v2-sdp8-vm-la-mt-overlay.dtbo \
+  seca-gh-vm-la-qam-overlay.dtbo \
+  seca-sdp8-vm-la-overlay.dtbo \
+"
+
+################################################################################
 ## Inheriting MSM configs
 . "${KERNEL_DIR}/build.config.msm.common"
 . "${KERNEL_DIR}/build.config.msm.perf"

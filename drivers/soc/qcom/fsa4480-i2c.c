@@ -191,15 +191,23 @@ static int fsa4480_usbc_analog_setup_switches(struct fsa4480_priv *fsa_priv)
 			__func__, rc);
 			return rc;
 		}
-		atomic_set(&(fsa_priv->usbc_mode), iio_val.intval);
+		mode = iio_val.intval;
+		dev_dbg(dev, "%s: setting GPIOs active = %d rcvd intval 0x%X\n",
+				__func__, mode != TYPEC_ACCESSORY_NONE, mode);
+		mutex_lock(&fsa_priv->notification_lock);
+		if (atomic_read(&(fsa_priv->usbc_mode)) == mode) {
+			mutex_unlock(&fsa_priv->notification_lock);
+			return 0; /* filter notifications received before */
+		}
+		atomic_set(&(fsa_priv->usbc_mode), mode);
+	} else {
+		mutex_lock(&fsa_priv->notification_lock);
+		/* get latest mode again within locked context */
+		mode = atomic_read(&(fsa_priv->usbc_mode));
+
+		dev_dbg(dev, "%s: setting GPIOs active = %d\n",
+			__func__, mode != TYPEC_ACCESSORY_NONE);
 	}
-
-	mutex_lock(&fsa_priv->notification_lock);
-	/* get latest mode again within locked context */
-	mode = atomic_read(&(fsa_priv->usbc_mode));
-
-	dev_dbg(dev, "%s: setting GPIOs active = %d\n",
-		__func__, mode != TYPEC_ACCESSORY_NONE);
 
 	switch (mode) {
 	/* add all modes FSA should notify for in here */
@@ -289,8 +297,11 @@ EXPORT_SYMBOL_GPL(fsa4480_reg_notifier);
 int fsa4480_unreg_notifier(struct notifier_block *nb,
 			     struct device_node *node)
 {
+	int rc = 0;
 	struct i2c_client *client = of_find_i2c_device_by_node(node);
 	struct fsa4480_priv *fsa_priv;
+	struct device *dev;
+	union power_supply_propval mode;
 
 	if (!client)
 		return -EINVAL;
@@ -299,9 +310,30 @@ int fsa4480_unreg_notifier(struct notifier_block *nb,
 	if (!fsa_priv)
 		return -EINVAL;
 
-	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
-	return blocking_notifier_chain_unregister
-					(&fsa_priv->fsa4480_notifier, nb);
+	if (fsa_priv->use_powersupply) {
+		dev = fsa_priv->dev;
+		if (!dev)
+			return -EINVAL;
+
+		rc = iio_read_channel_processed(fsa_priv->iio_ch, &mode.intval);
+		if (rc < 0)
+			dev_dbg(dev, "%s: Unable to read USB TYPEC_MODE: %d\n",
+				__func__, rc);
+
+		mutex_lock(&fsa_priv->notification_lock);
+		/* Do not reset switch settings for usb digital hs */
+		if (rc >= 0 && mode.intval == TYPEC_ACCESSORY_AUDIO)
+			fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+		rc = blocking_notifier_chain_unregister(
+					&fsa_priv->fsa4480_notifier, nb);
+		mutex_unlock(&fsa_priv->notification_lock);
+	} else {
+		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+		rc = blocking_notifier_chain_unregister(
+				&fsa_priv->fsa4480_notifier, nb);
+	}
+
+	return rc;
 }
 EXPORT_SYMBOL_GPL(fsa4480_unreg_notifier);
 

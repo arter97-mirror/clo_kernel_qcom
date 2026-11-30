@@ -103,6 +103,8 @@
 #define LLCC_CAM_OFE_STROV    93
 #define LLCC_CPUSS_HEU        94
 #define LLCC_MDM_PNG_FIXED   100
+#define LLCC_GCX_L_RD          254
+#define LLCC_GCX_R_RD          255
 #define LLCC_GPU_LAYERS        256
 #define LLCC_GPU_TEMP_DATA     257
 #define LLCC_VIDSC_LAYER0      258

@@ -1748,25 +1748,35 @@ static struct snd_usb_platform_ops offload_ops = {
 	.disconnect_cb = uaudio_disconnect,
 };
 
-static struct qsram_xhci __iomem *uaudio_get_qsram(struct device *dev)
+static struct platform_device *uaudio_find_dwc3_pdev(const char *compat)
 {
 	struct device_node *np;
+	struct platform_device *pdev;
+
+	for_each_compatible_node(np, NULL, compat) {
+		if (!of_device_is_available(np))
+			continue;
+
+		pdev = of_find_device_by_node(np);
+		if (pdev) {
+			of_node_put(np);
+			return pdev;
+		}
+	}
+
+	return NULL;
+}
+
+static struct qsram_xhci __iomem *uaudio_get_qsram(struct device *dev)
+{
 	struct platform_device *pdev;
 	struct qsram_xhci __iomem *qsram;
 
 	/* Find the dwc3-msm device node */
-	np = of_find_compatible_node(NULL, NULL, "qcom,dwc-usb3-msm");
-	if (!np) {
-		np = of_find_compatible_node(NULL, NULL, "qcom,dwc3-msm-fw-managed");
-		if (!np) {
-			dev_err(dev, "dwc3-msm device node not found\n");
-			return ERR_PTR(-ENODEV);
-		}
-	}
+	pdev = uaudio_find_dwc3_pdev("qcom,dwc-usb3-msm");
+	if (!pdev)
+		pdev = uaudio_find_dwc3_pdev("qcom,dwc3-msm-fw-managed");
 
-	/* Get the platform device */
-	pdev = of_find_device_by_node(np);
-	of_node_put(np);
 	if (!pdev) {
 		dev_err(dev, "dwc3-msm platform device not found\n");
 		return ERR_PTR(-ENODEV);

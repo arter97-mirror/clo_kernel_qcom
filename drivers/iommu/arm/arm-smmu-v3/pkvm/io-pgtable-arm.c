@@ -166,6 +166,6 @@ int kvm_arm_io_pgtable_free(struct io_pgtable *iopt)
 
 	io_pgtable_tlb_flush_all(iopt);
 	__arm_lpae_free_pgtable(data, data->start_level, data->pgd);
-	hyp_free(data);
+	/* hyp_free(data); */
 	return 0;
 }
