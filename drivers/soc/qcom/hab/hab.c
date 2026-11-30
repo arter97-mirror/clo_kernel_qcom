@@ -429,7 +429,7 @@ static struct virtual_channel *frontend_open(struct uhab_context *ctx,
 		ret = -EPROTO;
 		goto err;
 	} else if (ret || !recv_request) {
-		pr_err("hab_open_listen failed: %d, send cancel vcid %x subid %d openid %d\n",
+		pr_err_ratelimited("hab_open_listen failed: %d, send cancel vcid %x subid %d openid %d\n",
 			ret, vchan->id,
 			sub_id, open_id);
 		/* send cancel to BE due to FE's local close */
