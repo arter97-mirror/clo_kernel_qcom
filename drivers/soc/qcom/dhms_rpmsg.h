@@ -200,15 +200,15 @@ struct dhms_processor_entry {
  *
  * This structure tracks a single imported buffer through its full lifecycle.
  * It is created by dhms_import_dmabuf_multi() after IOMMU mapping and IMPORT
- * broadcast, stored in dhms_dev.buf_idr keyed by client_id, has its DMA-BUF
- * resources freed immediately on release, and is finally freed after all
- * RELEASE_ACKs are received in dhms_handle_release_ack().
+ * broadcast, stored in dhms_dev.buf_idr keyed by client_id until all
+ * RELEASE_ACKs are received, at which point dhms_handle_release_ack() frees
+ * the DMA-BUF/SMMU resources and removes the entry from the IDR.
  *
  * @client_id: IDR-allocated key, returned to userspace via DHMS_IOC_MAP
  * @fd: Original DMA-BUF fd (debug only — not used after import)
- * @dmabuf: DMA-BUF object (NULL after release)
- * @attach: DMA-BUF attachment (NULL after release)
- * @sgt: Scatter-gather table with IOVA (NULL after release)
+ * @dmabuf: DMA-BUF object (NULL after all ACKs received and resources freed)
+ * @attach: DMA-BUF attachment (NULL after all ACKs received)
+ * @sgt: Scatter-gather table with IOVA (NULL after all ACKs received)
  * @iova: SMMU IOVA sent to remote processors
  * @size: Buffer size in bytes
  * @flags: Caller-supplied flags forwarded to remote
@@ -216,7 +216,7 @@ struct dhms_processor_entry {
  * @ref_lock: Spinlock protecting processor_refs list
  * @num_processors: Number of processors that received this buffer
  * @acks_received: Count of ACKs received (for debugging/tracing)
- * @release_node: Link in dhms_dev.pending_releases list
+ * @release_node: Temporary link used by dhms_platform_remove() cleanup list
  */
 struct dhms_buffer_entry {
 	uint64_t                   client_id;
@@ -238,7 +238,7 @@ struct dhms_buffer_entry {
 	int                        num_processors;
 	atomic_t                   acks_received;
 
-	/* Link in dhms_dev.pending_releases */
+	/* Temporary link used during dhms_platform_remove() cleanup */
 	struct list_head           release_node;
 };
 
@@ -291,15 +291,19 @@ struct dhms_buf_node {
  * instance is created per platform device (one per DT node with compatible
  * "qcom,dhms-rpmsg") and manages multiple remote processors concurrently.
  *
+ * All buffers — both active (IMPORT sent, awaiting use) and release-pending
+ * (RELEASE sent, awaiting RELEASE_ACK) — are tracked in buf_idr. A buffer
+ * is removed from buf_idr only when all processors have sent RELEASE_ACK,
+ * at which point the SMMU mapping is torn down and the struct is freed.
+ *
  * @devt: Character device number
  * @cdev: Kernel cdev structure
  * @chardev: Device object for /dev/dhms
  * @class: Device class
  * @devname: Device name string ("dhms")
  * @dma_dev: DMA/IOMMU device (from qcom,dhms-dma-dev phandle)
- * @buf_idr: IDR for O(1) client_id → buffer lookup
- * @lock: Spinlock protecting buf_idr and pending_releases
- * @pending_releases: Buffers awaiting RELEASE_ACK from all processors
+ * @buf_idr: IDR for O(1) client_id → buffer lookup (active + release-pending)
+ * @lock: Spinlock protecting buf_idr
  * @processors: List of connected remote processors
  * @processor_lock: Spinlock protecting processors list
  * @num_processors: Count of currently online processors
@@ -317,10 +321,9 @@ struct dhms_device {
 	/* DMA/IOMMU device */
 	struct device    *dma_dev;
 
-	/* Buffer bookkeeping */
+	/* Buffer bookkeeping — active and release-pending buffers */
 	struct idr        buf_idr;
 	spinlock_t        lock;
-	struct list_head  pending_releases;
 
 	/* Multi-processor support */
 	struct list_head  processors;

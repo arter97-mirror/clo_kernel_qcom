@@ -76,9 +76,11 @@ static int __qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 	if (skb->sk)
 		sock_hold(skb->sk);
 
-	rc = wait_for_completion_interruptible_timeout(&qdev->prepared, msecs_to_jiffies(5000));
+	rc = wait_for_completion_interruptible_timeout(&qdev->prepared,
+						       msecs_to_jiffies(5000));
 	if (rc <= 0) {
-		pr_err("%s : timeout:%d\n", __func__, rc);
+		pr_err("%s: timed out waiting for MHI channel\n", __func__);
+		rc = rc ?: -ETIMEDOUT;
 		goto free_skb;
 	}
 
@@ -112,9 +114,9 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 			return -EIO;
 		}
 
+		reinit_completion(&qdev->ringfull);
 		rc = __qcom_mhi_qrtr_send(ep, skb);
 		if (rc == -EAGAIN) {
-			reinit_completion(&qdev->ringfull);
 			if (READ_ONCE(qdev->abort_tx)) {
 				if (skb->sk)
 					sock_put(skb->sk);
@@ -177,7 +179,6 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	dev_set_drvdata(&mhi_dev->dev, qdev);
 
 	qrtr_mhi_of_parse(mhi_dev, &net_id, &rt);
-
 	rc = qrtr_endpoint_register(&qdev->ep, net_id, rt, NULL);
 	if (rc)
 		return rc;

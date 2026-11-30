@@ -290,8 +290,7 @@ static void stmmac_global_err(struct stmmac_priv *priv)
 
 void stmmac_handle_switch_reset(struct stmmac_priv *priv)
 {
-	if (netif_running(priv->dev) &&
-	    !test_bit(STMMAC_RESET_REQUESTED, &priv->state))
+	if (netif_running(priv->dev))
 		stmmac_global_err(priv);
 }
 EXPORT_SYMBOL_GPL(stmmac_handle_switch_reset);
@@ -3174,12 +3173,14 @@ static void stmmac_tx_timer_arm(struct stmmac_priv *priv, u32 queue)
 	 * Try to cancel any timer if napi is scheduled, timer will be armed
 	 * again in the next scheduled napi.
 	 */
-	if (unlikely(!napi_is_scheduled(napi)))
-		hrtimer_start(&tx_q->txtimer,
-			      STMMAC_COAL_TIMER(tx_coal_timer),
-			      HRTIMER_MODE_REL);
-	else
+	if (unlikely(!napi_is_scheduled(napi))) {
+		if (unlikely(!(hrtimer_active(&tx_q->txtimer))))
+			hrtimer_start(&tx_q->txtimer,
+				      STMMAC_COAL_TIMER(tx_coal_timer),
+				      HRTIMER_MODE_REL);
+	} else {
 		hrtimer_try_to_cancel(&tx_q->txtimer);
+	}
 }
 
 /**
@@ -6423,6 +6424,7 @@ static int stmmac_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 	}
 
 	stmmac_enable_all_queues(priv);
+	stmmac_enable_all_dma_irq(priv);
 	return ret;
 }
 
@@ -8225,10 +8227,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->addr = page_pool_get_dma_addr(buf->page);
-				if (!buf->addr) {
-					pr_err("buf->addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 			}
 
 			if (priv->sph && !buf->sec_page) {
@@ -8237,10 +8235,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->sec_addr = page_pool_get_dma_addr(buf->sec_page);
-				if (!buf->sec_addr) {
-					pr_err("buf->sec_addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 				stmmac_set_desc_sec_addr(priv, p, buf->sec_addr, true);
 			} else {
 				buf->sec_page = NULL;

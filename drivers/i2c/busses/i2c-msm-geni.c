@@ -20,6 +20,7 @@
 #include <linux/soc/qcom/geni-se.h>
 #include <linux/qcom-geni-se-common.h>
 #include <linux/ipc_logging.h>
+#include <linux/pm_qos.h>
 #include <linux/dmaengine.h>
 #include <linux/msm_gpi.h>
 #include <linux/ioctl.h>
@@ -190,6 +191,8 @@ struct geni_i2c_dev {
 	struct clk *m_ahb_clk;
 	struct clk *s_ahb_clk;
 	struct clk *core_clk;
+	struct pm_qos_request i2c_pm_qos;
+	struct pm_qos_request i2c_pm_qos_xfer;
 	int cur_wr;
 	int cur_rd;
 	struct device *wrapper_dev;
@@ -230,6 +233,7 @@ struct geni_i2c_dev {
 	bool is_le_vm;
 	bool is_gsi_cmd;
 	bool pm_ctrl_client;
+	s32 pm_qos_latency;
 	bool req_chan;
 	bool first_xfer_done; /* for le-vm doing lock/unlock, after first xfer initiated. */
 	bool le_gpi_reset_done;
@@ -2107,6 +2111,7 @@ static int geni_i2c_gsi_write(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
 			gsi_bei = false;
 	}
 
+	*wr_index = (msg_index + 1) % MAX_NUM_TRE_MSGS;
 	gi2c->tx_desc = geni_i2c_prep_desc(gi2c, gi2c->tx_c, segs, true);
 	if (!gi2c->tx_desc) {
 		gi2c->err = -ENOMEM;
@@ -2126,9 +2131,8 @@ static int geni_i2c_gsi_write(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[],
 		gi2c->tx_desc->callback_param = NULL;
 	}
 	gi2c->gsi_tx.msg_cnt++;
-	*wr_index = (msg_index + 1) % MAX_NUM_TRE_MSGS;
 	I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
-		    "tx_cnt:%d", gi2c->gsi_tx.msg_cnt);
+		    "tx_cnt:%d wr_index: %d\n", gi2c->gsi_tx.msg_cnt, *wr_index);
 	/* Issue TX */
 	tx_cookie = dmaengine_submit(gi2c->tx_desc);
 	if (dma_submit_error(tx_cookie)) {
@@ -2648,6 +2652,16 @@ static int geni_i2c_gsi_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 						gi2c->ipcl);
 			gi2c->err = -ETIMEDOUT;
 
+			if (i < (num - 1)) {
+				ret = geni_i2c_stop_on_bus(gi2c);
+				if (ret) {
+					I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
+						"%s: stop_on_bus failed after timeout:%d\n",
+						__func__, ret);
+					goto geni_i2c_err_prep_sg;
+				}
+			}
+
 			/* WAR: Set flag to mark cancel pending if IOS stuck */
 			geni_ios = geni_read_reg(gi2c->base, SE_GENI_IOS);
 			if ((geni_ios & 0x3) != 0x3) { //SCL:b'1, SDA:b'0
@@ -2799,6 +2813,12 @@ static int geni_i2c_execute_xfer(struct geni_i2c_dev *gi2c,
 	unsigned long long start_time;
 	unsigned long long start_time_xfer = sched_clock();
 
+	if (gi2c->pm_qos_latency >= 0) {
+		cpu_latency_qos_add_request(&gi2c->i2c_pm_qos_xfer, gi2c->pm_qos_latency);
+		I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev, "voted for CPU QoS latency: %d usecs\n",
+			    gi2c->pm_qos_latency);
+	}
+
 	for (i = 0; i < num; i++) {
 		int stretch = (i < (num - 1));
 		u32 m_param = 0;
@@ -2926,6 +2946,9 @@ geni_i2c_execute_xfer_exit:
 	I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 		    "%s Time took for %d xfers = %llu nsecs\n",
 		    __func__, num, (sched_clock() - start_time_xfer));
+	if (cpu_latency_qos_request_active(&gi2c->i2c_pm_qos_xfer))
+		cpu_latency_qos_remove_request(&gi2c->i2c_pm_qos_xfer);
+
 	return ret;
 }
 
@@ -2963,6 +2986,11 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 	/* Do Not vote if is_le_vm: LA votes and pm_ctrl_client: client votes */
 	if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client) {
 		ret = pm_runtime_get_sync(gi2c->dev);
+		if (ret == -EACCES) {
+			I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
+				    "Runtime PM is disabled:%d\n", ret);
+			ret = 0;
+		}
 		if (ret < 0) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 					"error turning SE resources:%d\n", ret);
@@ -3260,7 +3288,7 @@ static int geni_i2c_resources_init(struct platform_device *pdev, struct geni_i2c
 
 	irq_set_status_flags(gi2c->irq, IRQ_NOAUTOEN);
 	ret = devm_request_irq(gi2c->dev, gi2c->irq, geni_i2c_irq,
-			       0, "i2c_geni", gi2c);
+			       IRQF_NO_SUSPEND | IRQF_EARLY_RESUME, "i2c_geni", gi2c);
 	if (ret) {
 		dev_err(gi2c->dev, "Request_irq failed:%d: err:%d\n",
 			gi2c->irq, ret);
@@ -3275,6 +3303,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	struct resource *res;
 	int ret;
 	struct device *dev = &pdev->dev;
+	u32 pm_qos_vote;
 
 	gi2c = devm_kzalloc(&pdev->dev, sizeof(*gi2c), GFP_KERNEL);
 	if (!gi2c)
@@ -3339,6 +3368,24 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	gi2c->pm_qos_latency = PM_QOS_DEFAULT_VALUE;
+	if (!gi2c->is_le_vm) {
+		if (!device_property_read_u32(&pdev->dev, "qcom,i2c-pm-qos", &pm_qos_vote)) {
+			gi2c->pm_qos_latency = (s32)pm_qos_vote;
+			if (gi2c->pm_qos_latency >= 0) {
+				cpu_latency_qos_add_request(&gi2c->i2c_pm_qos,
+							    gi2c->pm_qos_latency);
+				dev_dbg(&pdev->dev,
+					 "voted for CPU QoS latency: %d us\n",
+					 gi2c->pm_qos_latency);
+			} else {
+				dev_warn(&pdev->dev,
+					 "Invalid i2c-pm-qos value %d, only non-negative values are valid\n",
+					 gi2c->pm_qos_latency);
+			}
+		}
+	}
+
 	/*
 	 * For LE, clocks, gpio and icb voting will be provided by
 	 * LA. The I2C operates in GSI mode only for LE usecase,
@@ -3347,7 +3394,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	 */
 	ret = geni_i2c_resources_init(pdev, gi2c);
 	if (ret)
-		return ret;
+		goto err_qos_remove;
 
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,shared")) {
 		gi2c->is_shared = true;
@@ -3370,7 +3417,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 		if (ret) {
 			dev_err(&pdev->dev, "could not set DMA mask\n");
-			return ret;
+			goto err_qos_remove;
 		}
 	}
 
@@ -3378,14 +3425,16 @@ static int geni_i2c_probe(struct platform_device *pdev)
 					  &gi2c->tx_sg_dma, GFP_KERNEL);
 	if (!gi2c->tx_sg) {
 		dev_err(&pdev->dev, "could not allocate for tx_sg\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_qos_remove;
 	}
 
 	gi2c->rx_sg = dmam_alloc_coherent(gi2c->dev, sizeof(struct scatterlist),
 					&gi2c->rx_sg_dma, GFP_KERNEL);
 	if (!gi2c->rx_sg) {
 		dev_err(&pdev->dev, "could not allocate for rx_sg\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_qos_remove;
 	}
 
 	gi2c->adap.algo = &geni_i2c_algo;
@@ -3408,7 +3457,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	ret = i2c_add_adapter(&gi2c->adap);
 	if (ret) {
 		dev_err(gi2c->dev, "Add adapter failed, ret=%d\n", ret);
-		return ret;
+		goto err_qos_remove;
 	}
 
 	device_create_file(gi2c->dev, &dev_attr_capture_kpi);
@@ -3420,7 +3469,11 @@ static int geni_i2c_probe(struct platform_device *pdev)
 
 	pr_info("boot_kpi: M - DRIVER GENI_I2C_%d Ready\n", gi2c->adap.nr);
 	dev_info(gi2c->dev, "I2C probed\n");
-	return 0;
+err_qos_remove:
+	if (cpu_latency_qos_request_active(&gi2c->i2c_pm_qos))
+		cpu_latency_qos_remove_request(&gi2c->i2c_pm_qos);
+
+	return ret;
 }
 
 static void geni_i2c_remove(struct platform_device *pdev)
@@ -3774,6 +3827,43 @@ skip_bw_vote:
 	return 0;
 }
 
+static int __maybe_unused geni_i2c_suspend_noirq(struct device *dev)
+{
+	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+	int ret;
+
+	i2c_mark_adapter_suspended(&gi2c->adap);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		i2c_mark_adapter_resumed(&gi2c->adap);
+
+	return ret;
+}
+
+static int __maybe_unused geni_i2c_resume_noirq(struct device *dev)
+{
+	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * geni_i2c_suspend_late() calls pm_runtime_disable(), leaving
+	 * disable_depth at 1 after pm_runtime_force_resume() returns (which
+	 * only undoes the pm_runtime_disable() done by force_suspend).
+	 * Re-enable here to bring disable_depth back to 0.
+	 */
+	if (!pm_runtime_enabled(dev))
+		pm_runtime_enable(dev);
+
+	i2c_mark_adapter_resumed(&gi2c->adap);
+
+	return 0;
+}
+
 static int geni_i2c_suspend_late(struct device *device)
 {
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(device);
@@ -3848,9 +3938,20 @@ static int geni_i2c_suspend_late(struct device *device)
 {
 	return 0;
 }
+
+static int __maybe_unused geni_i2c_suspend_noirq(struct device *dev)
+{
+	return 0;
+}
+
+static int __maybe_unused geni_i2c_resume_noirq(struct device *dev)
+{
+	return 0;
+}
 #endif
 
 static const struct dev_pm_ops geni_i2c_pm_ops = {
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(geni_i2c_suspend_noirq, geni_i2c_resume_noirq)
 	.suspend_late		= geni_i2c_suspend_late,
 	.resume_early		= geni_i2c_resume_early,
 	.runtime_suspend	= geni_i2c_runtime_suspend,
