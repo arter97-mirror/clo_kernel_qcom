@@ -3480,7 +3480,7 @@ static void handle_gsi_buffer_setup_event(struct dwc3 *dwc)
 	struct dwc3_event_buffer *evt;
 	int i;
 
-	if (!mdwc->dwc3_active || !mdwc->gsi_ev_buff)
+	if (!mdwc->gsi_ev_buff)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
@@ -3520,7 +3520,7 @@ static void handle_gsi_buffer_cleanup_event(struct dwc3 *dwc)
 	struct dwc3_event_buffer *evt;
 	int i;
 
-	if (!mdwc->dwc3_active || !mdwc->gsi_ev_buff)
+	if (!mdwc->gsi_ev_buff)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
@@ -3572,9 +3572,6 @@ static void handle_gsi_buffer_clear_event(struct dwc3 *dwc)
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 	u32 reg;
 	int i;
-
-	if (!mdwc->dwc3_active)
-		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
 		reg = dwc3_msm_read_reg(mdwc->base,
@@ -7185,7 +7182,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err;
 
-	if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64))) {
+	if (dma_set_mask_and_coherent(dev, ~0ULL)) {
 		dev_err(&pdev->dev, "setting DMA mask to 64 failed.\n");
 		if (dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32))) {
 			dev_err(&pdev->dev, "setting DMA mask to 32 failed.\n");
