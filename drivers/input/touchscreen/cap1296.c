@@ -355,6 +355,7 @@ static int cap1296_init_chip(struct cap1296_device *cap)
 			dev_err(cap->dev, "Error: cap load default configuration failed\n");
 			return -1;
 		}
+		usleep_range(10000, 20000);
 	}
 	cap->init_complete = true;
 
@@ -525,7 +526,7 @@ static int cap1296_probe(struct i2c_client *client)
 			goto gpio_err;
 		}
 	}
-	msleep(200);
+	msleep(500);
 	ret = cap1296_init_chip(cap);
 	if (ret < 0)
 		goto ldo_err;
