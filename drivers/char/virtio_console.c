@@ -612,6 +612,8 @@ static ssize_t __send_to_port(struct port *port, struct scatterlist *sg,
 	unsigned int len;
 
 	out_vq = port->out_vq;
+	if (!out_vq)
+		return -EPIPE;
 
 	spin_lock_irqsave(&port->outvq_lock, flags);
 
@@ -1615,8 +1617,8 @@ static void handle_control_message(struct virtio_device *vdev,
 		break;
 	case VIRTIO_CONSOLE_RESIZE: {
 		struct {
-			__virtio16 rows;
 			__virtio16 cols;
+			__virtio16 rows;
 		} size;
 
 		if (!is_console_port(port))
@@ -1741,7 +1743,9 @@ static void out_intr(struct virtqueue *vq)
 
 	port = find_port_by_vq(vq->vdev->priv, vq);
 	if (!port) {
-		flush_bufs(vq, false);
+		/* Avoid unlocked num_free update; buffers are
+		 * cleaned up by remove_vqs() at freeze.
+		 */
 		return;
 	}
 
@@ -1755,7 +1759,9 @@ static void in_intr(struct virtqueue *vq)
 
 	port = find_port_by_vq(vq->vdev->priv, vq);
 	if (!port) {
-		flush_bufs(vq, false);
+		/* Avoid unlocked num_free update; buffers are
+		 * cleaned up by remove_vqs() at freeze.
+		 */
 		return;
 	}
 
@@ -2154,10 +2160,16 @@ static const unsigned int rproc_serial_features[] = {
 static int virtcons_freeze(struct virtio_device *vdev)
 {
 	struct ports_device *portdev;
-	struct port *port, *port2;
+	struct port *port;
 
 	portdev = vdev->priv;
 
+	/*
+	 * Break VQs and wait for any in-flight IRQ handlers to finish
+	 * before reset to prevent concurrent num_free updates.
+	 */
+	virtio_break_device(vdev);
+	virtio_synchronize_cbs(vdev);
 	virtio_reset_device(vdev);
 
 	if (use_multiport(portdev))
@@ -2182,10 +2194,19 @@ static int virtcons_freeze(struct virtio_device *vdev)
 		remove_port_data(port);
 	}
 
-	list_for_each_entry_safe(port, port2, &portdev->ports, list)
-		unplug_port(port);
-
 	remove_vqs(portdev);
+
+	/*
+	 * Null out per-port VQ pointers after freeing. Without this,
+	 * port->out_vq is a dangling pointer after del_vqs(). If printk
+	 * fires through the HVC console (e.g. PM framework logging
+	 * "returned 0" after freeze_noirq), put_chars() ->
+	 * __send_to_port() -> virtqueue_kick() will UAF the freed vq.
+	 */
+	list_for_each_entry(port, &portdev->ports, list) {
+		port->in_vq = NULL;
+		port->out_vq = NULL;
+	}
 
 	return 0;
 }
@@ -2202,17 +2223,18 @@ static int virtcons_restore(struct virtio_device *vdev)
 	if (ret)
 		return ret;
 
-	virtio_device_ready(portdev->vdev);
+	/* Update port VQ pointers before enabling the device. */
+	list_for_each_entry(port, &portdev->ports, list) {
+		port->in_vq = portdev->in_vqs[port->id];
+		port->out_vq = portdev->out_vqs[port->id];
+	}
 
-	add_port(portdev, 0);
+	virtio_device_ready(portdev->vdev);
 
 	if (use_multiport(portdev))
 		fill_queue(portdev->c_ivq, &portdev->c_ivq_lock);
 
 	list_for_each_entry(port, &portdev->ports, list) {
-		port->in_vq = portdev->in_vqs[port->id];
-		port->out_vq = portdev->out_vqs[port->id];
-
 		fill_queue(port->in_vq, &port->inbuf_lock);
 
 		/* Get port open/close status on the host */
