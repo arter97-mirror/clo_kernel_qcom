@@ -5906,6 +5906,15 @@ dma_map_err:
 		for (i = STMMAC_GET_ENTRY(first_entry, priv->dma_tx_size);
 		     i != entry;
 		     i = STMMAC_GET_ENTRY(i, priv->dma_tx_size)) {
+			struct dma_desc *err_desc;
+
+			if (priv->extend_desc)
+				err_desc = (struct dma_desc *)(tx_q->dma_etx + i);
+			else if (tx_q->tbs & STMMAC_TBS_AVAIL)
+				err_desc = &tx_q->dma_entx[i].basic;
+			else
+				err_desc = tx_q->dma_tx + i;
+
 			if (tx_q->tx_skbuff_dma[i].buf) {
 				dma_unmap_page(GET_MEM_PDEV_DEV,
 					       tx_q->tx_skbuff_dma[i].buf,
@@ -5915,6 +5924,10 @@ dma_map_err:
 				tx_q->tx_skbuff_dma[i].len = 0;
 				tx_q->tx_skbuff_dma[i].map_as_page = false;
 			}
+			/* Clear the OWN bit so the DMA engine never fetches
+			 * this descriptor again; its IOVA was just freed.
+			 */
+			stmmac_release_tx_desc(priv, err_desc, priv->mode);
 		}
 	}
 	tx_q->cur_tx = first_tx;
