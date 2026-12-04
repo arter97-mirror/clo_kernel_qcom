@@ -453,6 +453,7 @@ struct msm_geni_serial_port {
 	enum geni_se_xfer_mode xfer_mode;
 	struct dentry *dbg;
 	bool port_setup;
+	atomic_t active_tx;
 	unsigned int *rx_fifo;
 	int (*handle_rx)(struct uart_port *uport,
 			unsigned int rx_fifo_wc,
@@ -2125,6 +2126,7 @@ static void msm_geni_uart_gsi_tx_cb(void *ptr)
 				     msm_port->uport.dev,
 				     "%s.Tx sent out, Power off\n", __func__);
 			msm_geni_serial_power_off(uport);
+			atomic_set(&msm_port->active_tx, 0);
 		}
 		uart_write_wakeup(uport);
 	}
@@ -2298,6 +2300,7 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 	if (ret) {
 		dev_err(uport->dev, "%s: Allocation of Channel failed:%d\n",
 			__func__, ret);
+		atomic_set(&msm_port->active_tx, 0);
 		return;
 	}
 	sg_init_table(msm_port->gsi->tx_sg, 3);
@@ -2321,6 +2324,7 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 		dev_err(uport->dev, "%s:Failed to allocate memory\n",
 			__func__);
 		msm_geni_deallocate_chan(uport);
+		atomic_set(&msm_port->active_tx, 0);
 		return;
 	}
 	msm_port->gsi->tx_t.dword[0] =
@@ -2344,6 +2348,7 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 	if (!msm_port->gsi->tx_desc) {
 		dev_err(uport->dev, "%s:TX descriptor prep failed\n",
 			__func__);
+		atomic_set(&msm_port->active_tx, 0);
 		goto exit_gsi_tx_xfer;
 	}
 
@@ -2353,6 +2358,7 @@ static void msm_geni_uart_gsi_xfer_tx(struct work_struct *work)
 	if (dma_submit_error(tx_cookie)) {
 		pr_err("%s: dmaengine_submit failed (%d)\n", __func__, tx_cookie);
 		dmaengine_terminate_all(msm_port->gsi->tx_c);
+		atomic_set(&msm_port->active_tx, 0);
 		return;
 	}
 	reinit_completion(&msm_port->tx_xfer);
@@ -2657,6 +2663,7 @@ static void msm_geni_serial_start_tx(struct uart_port *uport)
 	unsigned int geni_ios;
 	unsigned long long start_time;
 	static unsigned int ios_log_limit;
+	int ret;
 
 	if (msm_port->uart_ssr.is_ssr_down) {
 		UART_LOG_DBG(msm_port->ipc_log_misc, uport->dev,
@@ -2714,23 +2721,28 @@ static void msm_geni_serial_start_tx(struct uart_port *uport)
 		/* Geni command setup should complete before returning.*/
 		mb();
 	} else if (msm_port->xfer_mode == GENI_SE_DMA) {
-		if (msm_port->tx_dma)
+		if (atomic_read(&msm_port->active_tx))
 			goto check_flow_ctrl;
 
+		atomic_set(&msm_port->active_tx, 1);
 		if (msm_port->uart_kpi) {
 			msm_port->uart_kpi_tx[msm_port->kpi_idx].xfer_req_sw.len =
 									msm_port->xmit_size;
 			msm_port->uart_kpi_tx[msm_port->kpi_idx].xfer_req_sw.time_stamp =
 									sched_clock();
 		}
-		if (msm_geni_serial_prep_dma_tx(uport) == -EPERM) {
-			UART_LOG_DBG(msm_port->ipc_log_tx, uport->dev, "%s: tx_en=0,\n",
-					__func__);
+		ret = msm_geni_serial_prep_dma_tx(uport);
+		if (ret) {
+			if (ret == -EPERM)
+				UART_LOG_DBG(msm_port->ipc_log_tx, uport->dev, "%s: tx_en=0,\n",
+						__func__);
+			atomic_set(&msm_port->active_tx, 0);
 			goto exit_start_tx;
 		}
 	} else if (msm_port->xfer_mode == GENI_GPI_DMA) {
-		if (msm_port->tx_dma)
+		if (atomic_read(&msm_port->active_tx))
 			goto check_flow_ctrl;
+		atomic_set(&msm_port->active_tx, 1);
 		queue_work(msm_port->tx_wq, &msm_port->tx_xfer_work);
 	}
 	geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
@@ -3657,9 +3669,12 @@ static int msm_geni_serial_handle_dma_tx(struct uart_port *uport)
 	msm_port->tx_dma = (dma_addr_t)NULL;
 	msm_port->xmit_size = 0;
 
-	if (!uart_circ_empty(xmit))
-		msm_geni_serial_prep_dma_tx(uport);
-	else {
+	if (!uart_circ_empty(xmit)) {
+		if (msm_geni_serial_prep_dma_tx(uport)) {
+			atomic_set(&msm_port->active_tx, 0);
+			uart_write_wakeup(uport);
+		}
+	} else {
 		/*
 		 * This will balance out the power vote put in during start_tx
 		 * allowing the device to suspend.
@@ -3669,6 +3684,7 @@ static int msm_geni_serial_handle_dma_tx(struct uart_port *uport)
 				"%s.Tx sent out, Power off\n", __func__);
 			msm_geni_serial_power_off(uport);
 		}
+		atomic_set(&msm_port->active_tx, 0);
 		uart_write_wakeup(uport);
 	}
 	return 0;
@@ -4302,6 +4318,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 		atomic_set(&msm_port->flush_buffers, 0);
 		msm_port->current_termios = NULL;
 		msm_port->count = 0;
+		atomic_set(&msm_port->active_tx, 0);
 	}
 	msm_port->port_state = UART_PORT_CLOSED_SHUTDOWN;
 	geni_capture_stop_time(&msm_port->se, msm_port->ipc_log_kpi, __func__,
@@ -4495,6 +4512,7 @@ static int msm_geni_serial_startup(struct uart_port *uport)
 
 	if (likely(!uart_console(uport))) {
 		msm_port->resuming_from_deep_sleep = false;
+		atomic_set(&msm_port->active_tx, 0);
 
 		ret = msm_geni_serial_power_on(&msm_port->uport);
 		if (ret) {
