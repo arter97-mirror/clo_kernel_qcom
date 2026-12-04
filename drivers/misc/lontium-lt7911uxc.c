@@ -15,6 +15,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/qcom/altmode-glink.h>
 #include <linux/atomic.h>
@@ -53,12 +54,29 @@
 #define LT7911_DRAIN_SETTLE_MS    100
 
 #define LT7911_DP_STATE_MS        1000
+#define LT7911_POWER_DOWN_GRACE_MS 1500
+#define LT7911_ATTENTION_DELAY_DEFAULT_MS 400
+#define LT7911_ATTENTION_DELAY_MAX_MS 10000
+#define LT7911_DP_TRAINING_CHECK_DELAY_MS       5000
+#define LT7911_DP_TRAINING_CHECK_INTERVAL_MS     500
+#define LT7911_DP_TRAINING_CHECK_MAX_RETRIES       6
+
+/*
+ * Bits in the LT7911 interrupt-type / ready-state value (reg 0x84).  The chip
+ * reports which parts of the stream description it has just refreshed, so the
+ * bits also tell us which register banks are meaningful on this read.
+ */
+#define LT7911_IRQ_VIDEO_READY    BIT(0)
+#define LT7911_IRQ_AUDIO_READY    BIT(1)
 
 struct lt7911uxc_data {
 	struct device *dev;
 	struct altmode_client *amclient;
 	struct mutex device_lock;
 	struct delayed_work info_work;
+	struct delayed_work delayed_power_down_work;
+	struct delayed_work dp_training_check_work;
+	unsigned int attention_delay_ms;
 	struct work_struct dpalt_work;
 	struct work_struct fw_upgrade_work;
 	atomic_t fw_upgrade_in_progress;
@@ -72,12 +90,22 @@ struct lt7911uxc_data {
 	struct regulator *lt7911_vdd;         /* LT7911 VDD supply (L4B) */
 	bool connected;
 	bool lt7911_poweron;
+	int last_width;
+	int last_height;
+	int last_fps;
+	int last_format;
+	int last_afreq;
+	int last_ach;
+	bool have_video_info;
+	bool have_audio_info;
 	bool usb_mux_only;        /* USB-only connect: just switch PS8822, no LT7911 ops */
 	int lanes;
 	int orientation;
+	u8 dp_training_check_retries;
 	u8 pan_ack_port_index;    /* port_index to use when sending PAN ACKs from dpalt_work */
 	struct cci_util_handle *cci_handle;   /* handle to dpin_cci_util device, set at probe */
 	struct usbmux_handle *usbmux_handle; /* handle to usbmux_ps8822 device, set at probe */
+	struct wakeup_source *ws;
 };
 
 enum dpin_pin_assignment {
@@ -113,6 +141,21 @@ static int  lt7911_firmware_debug_flag;
 static bool lt7911_sysfs_registered;
 
 static int lt7911_mipi_enable(struct lt7911uxc_data *lt7911, int enable);
+
+static bool android_boot_mode_charger(void)
+{
+	const char *cmdline = NULL;
+	struct device_node *np = of_find_node_by_path("/chosen");
+
+	if (np) {
+		cmdline = of_get_property(np, "bootargs", NULL);
+		of_node_put(np);
+		if (cmdline && strstr(cmdline, "androidboot.mode=charger"))
+			return true;
+	}
+
+	return false;
+}
 
 static int lt7911_power_up(struct lt7911uxc_data *lt7911)
 {
@@ -173,7 +216,9 @@ static int lt7911_power_up(struct lt7911uxc_data *lt7911)
 	}
 
 	lt7911->lt7911_poweron = true;
-	dev_dbg(lt7911->dev, "LT7911 power up complete\n");
+	if (lt7911->cci_handle)
+		cci_util_lt7911_set_power_state(lt7911->cci_handle, true);
+	dev_info(lt7911->dev, "LT7911 power up complete\n");
 
 	return ret;
 }
@@ -221,6 +266,21 @@ static int lt7911_power_down(struct lt7911uxc_data *data)
 	return 0;
 }
 
+static void lt7911_delayed_power_down_work_fn(struct work_struct *work)
+{
+	struct lt7911uxc_data *lt7911 =
+		container_of(to_delayed_work(work), struct lt7911uxc_data,
+			     delayed_power_down_work);
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->connected && lt7911->lt7911_poweron) {
+		dev_info(lt7911->dev,
+			 "delayed_power_down_work: grace period expired, powering down LT7911\n");
+		lt7911_power_down(lt7911);
+	}
+	mutex_unlock(&lt7911->device_lock);
+}
+
 static void lt7911_notify_event(struct lt7911uxc_data *lt7911, int irq, int w, int h, int fps,
 					int format, int afreq, int ach)
 {
@@ -242,6 +302,12 @@ static void lt7911_notify_event(struct lt7911uxc_data *lt7911, int irq, int w, i
 		snprintf(state, sizeof(state), "STATE=VIDEO_AUDIO_READY");
 	else if (irq > 3)
 		snprintf(state, sizeof(state), "STATE=HDR_STR_READY");
+	else if (irq == -2)
+		snprintf(state, sizeof(state), "STATE=DISCONNECT");
+	else if (irq == -3)
+		snprintf(state, sizeof(state), "STATE=DP_TRAINING_SUCCESS");
+	else if (irq == -4)
+		snprintf(state, sizeof(state), "STATE=DP_TRAINING_FAILED");
 	else
 		snprintf(state, sizeof(state), "STATE=UNKNOWN");
 	snprintf(width, sizeof(width), "WIDTH=%d", w);
@@ -309,6 +375,7 @@ static void lt7911uxc_dpalt_work_fn(struct work_struct *work)
 	bool connected;
 	bool usb_mux;
 	int lanes, orientation;
+	unsigned int delay_ms;
 	u8 port_index;
 
 	mutex_lock(&lt7911->device_lock);
@@ -334,26 +401,39 @@ static void lt7911uxc_dpalt_work_fn(struct work_struct *work)
 
 	if (!connected) {
 		/* Cable detach */
-		dev_dbg(lt7911->dev, "dpalt_work: cable detached, powering down\n");
+		cancel_delayed_work_sync(&lt7911->dp_training_check_work);
+		dev_info(lt7911->dev, "dpalt_work: cable detached, scheduling delayed power down\n");
 		usbmux_setmode(lt7911->usbmux_handle, lanes, orientation);
 		usbmux_sethpd(lt7911->usbmux_handle, false);
 
 		mutex_lock(&lt7911->device_lock);
-		lt7911_power_down(lt7911);
-		mutex_unlock(&lt7911->device_lock);
-
+		lt7911->dp_training_check_retries = 0;
+		lt7911->have_video_info = false;
+		lt7911->have_audio_info = false;
 		/*
 		 * Notify userspace that the stream is gone: all fields zeroed
 		 * signals VIDEO_OR_AUDIO_NOT_READY / disconnected.
 		 */
 		lt7911_notify_event(lt7911, 0, 0, 0, 0, 0, 0, 0);
+
+		/* Defer cutting power by 1500ms to allow streamoff I2C transfers to finish cleanly */
+		__pm_wakeup_event(lt7911->ws, LT7911_POWER_DOWN_GRACE_MS + 200);
+		queue_delayed_work(system_freezable_wq,
+				   &lt7911->delayed_power_down_work,
+				   msecs_to_jiffies(LT7911_POWER_DOWN_GRACE_MS));
+		mutex_unlock(&lt7911->device_lock);
+
 		lt7911uxc_send_pan_ack(lt7911, DPIN_PAN_ACK, port_index);
 	} else {
 		/* Cable attach */
 		dev_dbg(lt7911->dev, "dpalt_work: cable attached, lanes=%d orientation=%d\n",
 			    lanes, orientation);
 
+		/* Cancel pending delayed power-down if cable is reconnected */
+		cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
 		mutex_lock(&lt7911->device_lock);
+		if (!lt7911->lt7911_poweron)
+			atomic_set(&lt7911->int_event_cnt, 0);
 		rc = lt7911_power_up(lt7911);
 		if (rc) {
 			dev_err(lt7911->dev,
@@ -363,16 +443,35 @@ static void lt7911uxc_dpalt_work_fn(struct work_struct *work)
 			mutex_unlock(&lt7911->device_lock);
 			return;
 		}
+		lt7911->dp_training_check_retries = 0;
 		mutex_unlock(&lt7911->device_lock);
 
 		dev_dbg(lt7911->dev, "dpalt_work: powered up LT7911, switching usbmux to %d+%d\n",
 			    lanes, orientation);
 		usbmux_setmode(lt7911->usbmux_handle, lanes, orientation);
-		usbmux_sethpd(lt7911->usbmux_handle, true);
 		lt7911uxc_send_pan_ack(lt7911, DPIN_PAN_ACK, port_index);
+		mutex_lock(&lt7911->device_lock);
+		delay_ms = lt7911->attention_delay_ms;
+		mutex_unlock(&lt7911->device_lock);
+		if (delay_ms)
+			msleep(delay_ms);
+
+		mutex_lock(&lt7911->device_lock);
+		connected = lt7911->connected && lt7911->lt7911_poweron &&
+			lt7911->lanes == lanes && lt7911->orientation == orientation &&
+			lt7911->pan_ack_port_index == port_index &&
+			!atomic_read(&lt7911->fw_upgrade_in_progress);
+		mutex_unlock(&lt7911->device_lock);
+		if (!connected)
+			return;
+
+		usbmux_sethpd(lt7911->usbmux_handle, true);
 		dev_dbg(lt7911->dev, "sending the Attention Message ack to ADSP PD\n");
 		trace_lt7911_attention_ack(port_index, DPIN_SEND_ATTENTION);
 		lt7911uxc_send_pan_ack(lt7911, DPIN_SEND_ATTENTION, port_index);
+		mod_delayed_work(system_freezable_wq,
+				 &lt7911->dp_training_check_work,
+				 msecs_to_jiffies(LT7911_DP_TRAINING_CHECK_DELAY_MS));
 	}
 }
 
@@ -382,6 +481,7 @@ static void lt7911_info_work_fn(struct work_struct *work)
 		container_of(to_delayed_work(work), struct lt7911uxc_data, info_work);
 	int irq = 0, width = 0, height = 0, fps = 0, format = 0, afreq = 0, ach = 0;
 	int snapshot, rc, retries = 0;
+	bool video_live, audio_live, suppress, disconnected;
 
 	/*
 	 * Drain-loop for hotplug robustness:
@@ -397,10 +497,22 @@ static void lt7911_info_work_fn(struct work_struct *work)
 	 */
 	do {
 		snapshot = atomic_read(&lt7911->int_event_cnt);
+		irq = 0;
+		width = 0;
+		height = 0;
+		fps = 0;
+		format = 0;
+		afreq = 0;
+		ach = 0;
 
 		mutex_lock(&lt7911->device_lock);
 		if (!lt7911->lt7911_poweron) {
 			mutex_unlock(&lt7911->device_lock);
+			if (android_boot_mode_charger()) {
+				dev_err(lt7911->dev,
+					"device powered off in charge mode, skip setting DP state\n");
+				return;
+			}
 			dev_dbg(lt7911->dev, "device powered off, set DP state\n");
 			if (usbmux_setdpstate(lt7911->usbmux_handle, true))
 				dev_warn(lt7911->dev,
@@ -432,12 +544,64 @@ static void lt7911_info_work_fn(struct work_struct *work)
 		}
 		cci_util_lt7911_disable_i2c(lt7911->cci_handle);
 
-		if (lt7911->connected && (!irq || !width || !height)) {
+		/*
+		 * The LT7911 only refreshes the register bank belonging to the
+		 * event that raised GPIO0.
+		 */
+		video_live = (width > 0 && height > 0);
+		audio_live = (afreq > 0);
+
+		mutex_lock(&lt7911->device_lock);
+
+		if (irq & LT7911_IRQ_VIDEO_READY) {
+			if (video_live) {
+				lt7911->last_width = width;
+				lt7911->last_height = height;
+				lt7911->last_fps = fps;
+				lt7911->last_format = format;
+				lt7911->have_video_info = true;
+			} else if (lt7911->have_video_info) {
+				width = lt7911->last_width;
+				height = lt7911->last_height;
+				fps = lt7911->last_fps;
+				format = lt7911->last_format;
+				dev_dbg(lt7911->dev,
+					"video registers stale, using cached %dx%d\n",
+					width, height);
+			}
+		}
+
+		if (irq & LT7911_IRQ_AUDIO_READY) {
+			if (audio_live) {
+				lt7911->last_afreq = afreq;
+				lt7911->last_ach = ach;
+				lt7911->have_audio_info = true;
+			} else if (lt7911->have_audio_info) {
+				afreq = lt7911->last_afreq;
+				ach = lt7911->last_ach;
+				dev_dbg(lt7911->dev,
+					"audio registers stale, using cached %dKhz/%dch\n",
+					afreq, ach);
+			}
+		}
+
+		/*
+		 * Only a connected cable with nothing at all reported is treated
+		 * as a spurious read worth dropping.
+		 */
+		suppress = lt7911->connected && !irq && !lt7911->have_video_info;
+		disconnected = lt7911->connected && !irq;
+
+		mutex_unlock(&lt7911->device_lock);
+
+		if (suppress) {
 			dev_dbg(lt7911->dev,
 				"Ignore notification when connected and registers indicate 0\n");
+		} else if (disconnected) {
+			lt7911_mipi_enable(lt7911, 0);
+			lt7911_notify_event(lt7911, -2, width, height, fps, format, afreq, ach);
 		} else {
 			lt7911_mipi_enable(lt7911, 1);
-			cci_util_lt7911_enable_i2c(lt7911->cci_handle);
 			lt7911_notify_event(lt7911, irq, width, height, fps, format, afreq, ach);
 		}
 
@@ -492,6 +656,7 @@ static int lt7911uxc_dpalt_notify(void *priv, void *payload_data, size_t len)
 			dev_dbg(lt7911->dev, "DPIN cable is removed...\n");
 
 			lt7911->pan_ack_port_index = port_index;
+			__pm_wakeup_event(lt7911->ws, LT7911_POWER_DOWN_GRACE_MS + 200);
 			mutex_unlock(&lt7911->device_lock);
 			/*
 			 * Using the freezable workqueue guarantees that background tasks are
@@ -555,6 +720,8 @@ static int lt7911uxc_dpalt_notify(void *priv, void *payload_data, size_t len)
 	if (newly_connected && local_lanes > 0) {
 		lt7911_notify_event(lt7911, -1, 0, 0, 0, 0, 0, 0);
 		queue_work(system_freezable_wq, &lt7911->dpalt_work);
+	} else {
+		lt7911uxc_send_pan_ack(lt7911, DPIN_PAN_ACK, port_index);
 	}
 
 	return rc;
@@ -669,7 +836,6 @@ static int lt7911uxc_parse_dts(struct lt7911uxc_data *lt7911)
 static irqreturn_t lt7911_gpio0_irq_handler(int irq, void *dev_id)
 {
 	struct lt7911uxc_data *lt7911 = dev_id;
-	int event_cnt;
 
 	dev_dbg(lt7911->dev, "GPIO0 IRQ fired (irq=%d)\n", irq);
 
@@ -686,13 +852,16 @@ static irqreturn_t lt7911_gpio0_irq_handler(int irq, void *dev_id)
 	}
 
 	/*
-	 * Atomically record that an interrupt has arrived.  The drain-loop in
-	 * lt7911_info_work_fn() reads this counter before and after the I2C
-	 * transaction; if it changed, at least one interrupt was coalesced and
-	 * the loop re-reads the hardware state.
+	 * Atomically count IRQs so info_work can detect new events during reads.
+	 * DP attach resets the counter before powering up the chip. Skip the
+	 * first IRQ, observed to carry no valid stream information at startup,
+	 * to avoid I2C register accesses interfering with DP link training.
 	 */
-	event_cnt = atomic_inc_return(&lt7911->int_event_cnt);
-	trace_lt7911_gpio0_irq(irq, event_cnt);
+	if (atomic_inc_return(&lt7911->int_event_cnt) == 1) {
+		dev_info(lt7911->dev, "Ignore first GPIO0 IRQ after power up\n");
+		return IRQ_HANDLED;
+	}
+	trace_lt7911_gpio0_irq(irq, atomic_read(&lt7911->int_event_cnt));
 	cancel_delayed_work(&lt7911->info_work);
 	queue_delayed_work(system_freezable_wq, &lt7911->info_work,
 			msecs_to_jiffies(LT7911_DRAIN_SETTLE_MS));
@@ -1203,6 +1372,445 @@ static ssize_t lt7911_dp_traning_show(struct device *dev,
 	return snprintf(buf, PAGE_SIZE, "0x%x\n", val);
 }
 
+#define LT7911_BANK_ADDRESS		0xff
+#define LT7911_DPCD_BANK		0xf1
+#define LT7911_DPCD_READ_REG		0x54
+#define LT7911_DPCD_LINK_BW_SET		0x100
+#define LT7911_DPCD_LANE_COUNT_SET	0x101
+#define LT7911_DPCD_LANE0_1_STATUS	0x202
+#define LT7911_DPCD_LANE2_3_STATUS	0x203
+#define LT7911_DPCD_LANE_ALIGN_STATUS	0x204
+#define LT7911_DP_LANE_COUNT_MASK	0x0f
+#define LT7911_DP_ENHANCED_FRAME_EN	BIT(7)
+#define LT7911_DP_CHANNEL_EQ_BITS	0x07
+#define LT7911_DP_INTERLANE_ALIGN_DONE	BIT(0)
+#define LT7911_PCR_PLL_BANK		0xe2
+#define LT7911_PCR_PLL_REG		0x28
+#define LT7911_PCR_STABLE_BANK		0xf3
+#define LT7911_PCR_STABLE_REG		0xdf
+#define LT7911_LANE_ERR_BANK		0xf1
+#define LT7911_LANE_ERR_REG		0xcc
+#define LT7911_LANE_ERR_CLEAR_REG	0xa5
+
+static const u16 lt7911_dpcd_dump_addrs[] = {
+	0x100, 0x101, 0x103, 0x104, 0x105, 0x106, 0x107,
+	0x202, 0x203, 0x204,
+	0x240, 0x241, 0x242, 0x243, 0x244, 0x245,
+};
+
+static const char * const lt7911_dpcd_dump_names[] = {
+	"LINK_BW_SET",
+	"LANE_COUNT_SET",
+	"TRAINING_LANE0_SET",
+	"TRAINING_LANE1_SET",
+	"TRAINING_LANE2_SET",
+	"TRAINING_LANE3_SET",
+	"DOWNSPREAD_CTRL",
+	"LANE0_1_STATUS",
+	"LANE2_3_STATUS",
+	"LANE_ALIGN_STATUS_UPDATED",
+	"TEST_SINK_MISC[0x240]",
+	"TEST_SINK_MISC[0x241]",
+	"TEST_SINK_MISC[0x242]",
+	"TEST_SINK_MISC[0x243]",
+	"TEST_SINK_MISC[0x244]",
+	"TEST_SINK_MISC[0x245]",
+};
+
+static int lt7911_set_bank(struct lt7911uxc_data *lt7911, u8 bank)
+{
+	struct dpin_cci_util_i2c_reg_array bank_sel = {
+		.reg_addr = LT7911_BANK_ADDRESS,
+		.reg_data = bank,
+	};
+
+	return cci_util_lt7911_reg_write(lt7911->cci_handle, &bank_sel, 1);
+}
+
+static int lt7911_dpcd_indirect_read(struct lt7911uxc_data *lt7911,
+				     u32 dpcd_addr, int *val)
+{
+	int rc;
+	struct dpin_cci_util_i2c_reg_array set_addr[] = {
+		{ .reg_addr = 0x03, .reg_data = (dpcd_addr >> 16) & 0xff },
+		{ .reg_addr = 0x04, .reg_data = (dpcd_addr >> 8) & 0xff },
+		{ .reg_addr = 0x05, .reg_data = dpcd_addr & 0xff },
+	};
+
+	rc = cci_util_lt7911_reg_write(lt7911->cci_handle,
+				       set_addr, ARRAY_SIZE(set_addr));
+	if (rc < 0)
+		return rc;
+
+	return cci_util_lt7911_reg_read(lt7911->cci_handle,
+					LT7911_DPCD_READ_REG, val);
+}
+
+static bool lt7911_dp_training_ok(u8 lane_count, u8 lane01,
+				  u8 lane23, u8 align)
+{
+	int lane;
+
+	if (lane_count != 1 && lane_count != 2 && lane_count != 4)
+		return false;
+
+	if (!(align & LT7911_DP_INTERLANE_ALIGN_DONE))
+		return false;
+
+	for (lane = 0; lane < lane_count; lane++) {
+		u8 status = lane < 2 ? lane01 : lane23;
+
+		status >>= (lane % 2) * 4;
+		if ((status & LT7911_DP_CHANNEL_EQ_BITS) !=
+				LT7911_DP_CHANNEL_EQ_BITS)
+			return false;
+	}
+
+	return true;
+}
+
+static const char *lt7911_dp_link_rate_name(u8 link_bw)
+{
+	switch (link_bw) {
+	case 0x06:
+		return "RBR(1.62Gbps/lane)";
+	case 0x0a:
+		return "HBR(2.7Gbps/lane)";
+	case 0x14:
+		return "HBR2(5.4Gbps/lane)";
+	case 0x1e:
+		return "HBR3(8.1Gbps/lane)";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+static void lt7911_dump_dp_training_failure(struct lt7911uxc_data *lt7911)
+{
+	u8 lane_error[8] = { 0 };
+	size_t i;
+	int lane;
+	int val;
+	int rc;
+
+	dev_err(lt7911->dev, "DP training failed: DPCD and lane error raw dump\n");
+	cci_util_lt7911_enable_i2c(lt7911->cci_handle);
+
+	rc = lt7911_set_bank(lt7911, LT7911_DPCD_BANK);
+	if (rc < 0) {
+		dev_err(lt7911->dev, "DPCD dump: set bank F1 failed rc=%d\n", rc);
+		goto disable_i2c;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(lt7911_dpcd_dump_addrs); i++) {
+		val = 0;
+		rc = lt7911_dpcd_indirect_read(lt7911,
+					       lt7911_dpcd_dump_addrs[i], &val);
+		if (rc < 0)
+			dev_err(lt7911->dev,
+				"DPCD[0x%03x] %-30s = READ_ERR(%d)\n",
+				lt7911_dpcd_dump_addrs[i],
+				lt7911_dpcd_dump_names[i], rc);
+		else
+			dev_err(lt7911->dev,
+				"DPCD[0x%03x] %-30s = 0x%02x\n",
+				lt7911_dpcd_dump_addrs[i],
+				lt7911_dpcd_dump_names[i], val);
+	}
+
+	rc = lt7911_set_bank(lt7911, LT7911_LANE_ERR_BANK);
+	if (rc < 0) {
+		dev_err(lt7911->dev,
+			"lane error raw dump: set bank F1 failed rc=%d\n", rc);
+		goto disable_i2c;
+	}
+
+	rc = cci_util_lt7911_reg_read_seq(lt7911->cci_handle,
+					  LT7911_LANE_ERR_REG, lane_error,
+					  ARRAY_SIZE(lane_error));
+	if (rc < 0) {
+		dev_err(lt7911->dev, "lane error raw dump failed rc=%d\n", rc);
+		goto disable_i2c;
+	}
+
+	for (lane = 0; lane < 4; lane++)
+		dev_err(lt7911->dev, "Lane%d = 0x%02x 0x%02x\n", lane,
+			lane_error[lane * 2], lane_error[lane * 2 + 1]);
+
+disable_i2c:
+	cci_util_lt7911_disable_i2c(lt7911->cci_handle);
+}
+
+static void lt7911_dp_training_check_work_fn(struct work_struct *work)
+{
+	struct lt7911uxc_data *lt7911 =
+		container_of(to_delayed_work(work), struct lt7911uxc_data,
+			     dp_training_check_work);
+	int link_bw = 0;
+	int lane_set = 0;
+	int lane01 = 0;
+	int lane23 = 0;
+	int align = 0;
+	u8 lane_count;
+	bool retry = false;
+	int rc;
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->connected || !lt7911->lt7911_poweron ||
+	    !lt7911->cci_handle)
+		goto unlock;
+
+	cci_util_lt7911_enable_i2c(lt7911->cci_handle);
+	rc = lt7911_set_bank(lt7911, LT7911_DPCD_BANK);
+	if (rc < 0)
+		goto disable_i2c;
+
+	rc = lt7911_dpcd_indirect_read(lt7911,
+				       LT7911_DPCD_LINK_BW_SET, &link_bw);
+	if (rc < 0)
+		goto disable_i2c;
+
+	rc = lt7911_dpcd_indirect_read(lt7911,
+				       LT7911_DPCD_LANE_COUNT_SET, &lane_set);
+	if (rc < 0)
+		goto disable_i2c;
+
+	rc = lt7911_dpcd_indirect_read(lt7911,
+				       LT7911_DPCD_LANE0_1_STATUS, &lane01);
+	if (rc < 0)
+		goto disable_i2c;
+
+	rc = lt7911_dpcd_indirect_read(lt7911,
+				       LT7911_DPCD_LANE2_3_STATUS, &lane23);
+	if (rc < 0)
+		goto disable_i2c;
+
+	rc = lt7911_dpcd_indirect_read(lt7911,
+				       LT7911_DPCD_LANE_ALIGN_STATUS, &align);
+
+disable_i2c:
+	cci_util_lt7911_disable_i2c(lt7911->cci_handle);
+
+	lane_count = lane_set & LT7911_DP_LANE_COUNT_MASK;
+	if (!rc && lt7911_dp_training_ok(lane_count, lane01, lane23, align)) {
+		lt7911->dp_training_check_retries = 0;
+		dev_info(lt7911->dev,
+			 "DP training success: link_rate=%s raw=0x%02x lanes=%u enhanced=%u lane01=0x%02x lane23=0x%02x align=0x%02x\n",
+			 lt7911_dp_link_rate_name(link_bw), link_bw, lane_count,
+			 !!(lane_set & LT7911_DP_ENHANCED_FRAME_EN),
+			 lane01, lane23, align);
+		lt7911_notify_event(lt7911, -3, 0, 0, 0, 0, 0, 0);
+		goto unlock;
+	}
+
+	if (lt7911->dp_training_check_retries <
+			LT7911_DP_TRAINING_CHECK_MAX_RETRIES) {
+		lt7911->dp_training_check_retries++;
+		retry = true;
+	} else {
+		lt7911->dp_training_check_retries = 0;
+		lt7911_dump_dp_training_failure(lt7911);
+		lt7911_notify_event(lt7911, -4, 0, 0, 0, 0, 0, 0);
+	}
+
+unlock:
+	mutex_unlock(&lt7911->device_lock);
+
+	if (retry)
+		mod_delayed_work(system_freezable_wq,
+				 &lt7911->dp_training_check_work,
+				 msecs_to_jiffies(LT7911_DP_TRAINING_CHECK_INTERVAL_MS));
+}
+
+static ssize_t lt7911_dpcd_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	size_t i;
+	int rc;
+	int val;
+
+	if (!lt7911)
+		return -ENODEV;
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->lt7911_poweron || !lt7911->cci_handle) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+
+	cci_util_lt7911_enable_i2c(lt7911->cci_handle);
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "=== DP Training DPCD ===\n");
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "=== training result depends on lane count and align status ===\n");
+
+	rc = lt7911_set_bank(lt7911, LT7911_DPCD_BANK);
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: set bank F1 failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(lt7911_dpcd_dump_addrs); i++) {
+		val = 0;
+		rc = lt7911_dpcd_indirect_read(lt7911,
+					       lt7911_dpcd_dump_addrs[i], &val);
+		if (rc < 0)
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 "DPCD[0x%03X] %-30s = READ_ERR(%d)\n",
+					 lt7911_dpcd_dump_addrs[i],
+					 lt7911_dpcd_dump_names[i], rc);
+		else
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 "DPCD[0x%03X] %-30s = 0x%02X\n",
+					 lt7911_dpcd_dump_addrs[i],
+					 lt7911_dpcd_dump_names[i], val);
+	}
+
+disable_i2c:
+	cci_util_lt7911_disable_i2c(lt7911->cci_handle);
+	mutex_unlock(&lt7911->device_lock);
+	return len;
+
+unlock:
+	mutex_unlock(&lt7911->device_lock);
+	return rc;
+}
+
+static ssize_t lt7911_pcr_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	ssize_t len = 0;
+	int pcr_pll = 0;
+	int pcr_stable = 0;
+	int rc;
+
+	if (!lt7911)
+		return -ENODEV;
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->lt7911_poweron || !lt7911->cci_handle) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+
+	cci_util_lt7911_enable_i2c(lt7911->cci_handle);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "=== PCR Status ===\n");
+
+	rc = lt7911_set_bank(lt7911, LT7911_PCR_PLL_BANK);
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: set bank E2 failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	rc = cci_util_lt7911_reg_read(lt7911->cci_handle,
+				      LT7911_PCR_PLL_REG, &pcr_pll);
+	if (rc < 0)
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "PCR_PLL (E2h:28h) = READ_ERR(%d)\n", rc);
+	else
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "PCR_PLL (E2h:28h) = 0x%02X\n", pcr_pll);
+
+	rc = lt7911_set_bank(lt7911, LT7911_PCR_STABLE_BANK);
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: set bank F3 failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	rc = cci_util_lt7911_reg_read(lt7911->cci_handle,
+				      LT7911_PCR_STABLE_REG, &pcr_stable);
+	if (rc < 0)
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "PCR_STABLE (F3h:DFh) = READ_ERR(%d)\n", rc);
+	else
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "PCR_STABLE (F3h:DFh) = 0x%02X\n", pcr_stable);
+
+disable_i2c:
+	cci_util_lt7911_disable_i2c(lt7911->cci_handle);
+	mutex_unlock(&lt7911->device_lock);
+	return len;
+
+unlock:
+	mutex_unlock(&lt7911->device_lock);
+	return rc;
+}
+
+static ssize_t lt7911_dp_lane_error_raw_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct dpin_cci_util_i2c_reg_array clear_error[] = {
+		{ .reg_addr = LT7911_LANE_ERR_CLEAR_REG, .reg_data = 0x0f },
+		{ .reg_addr = LT7911_LANE_ERR_CLEAR_REG, .reg_data = 0x00 },
+	};
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	u8 err_bytes[8] = { 0 };
+	ssize_t len = 0;
+	int rc;
+	int i;
+
+	if (!lt7911)
+		return -ENODEV;
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->lt7911_poweron || !lt7911->cci_handle) {
+		rc = -ENODEV;
+		goto unlock;
+	}
+
+	cci_util_lt7911_enable_i2c(lt7911->cci_handle);
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "=== DP Lane Error Raw ===\n");
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "=== 0x80 0x00 means DP Signal ok ===\n");
+
+	rc = lt7911_set_bank(lt7911, LT7911_LANE_ERR_BANK);
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: set bank F1 failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	msleep(100);
+	rc = cci_util_lt7911_reg_write(lt7911->cci_handle,
+				       clear_error, ARRAY_SIZE(clear_error));
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: clear lane errors failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	rc = cci_util_lt7911_reg_read_seq(lt7911->cci_handle,
+					  LT7911_LANE_ERR_REG, err_bytes,
+					  ARRAY_SIZE(err_bytes));
+	if (rc < 0) {
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "ERROR: read lane errors failed (%d)\n", rc);
+		goto disable_i2c;
+	}
+
+	for (i = 0; i < 4; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "Lane%d = 0x%02X 0x%02X\n",
+				 i, err_bytes[i * 2], err_bytes[i * 2 + 1]);
+
+disable_i2c:
+	cci_util_lt7911_disable_i2c(lt7911->cci_handle);
+	mutex_unlock(&lt7911->device_lock);
+	return len;
+
+unlock:
+	mutex_unlock(&lt7911->device_lock);
+	return rc;
+}
+
 /**
  * lt7911_hdcp_version_show - read the HDCP version register (0x95).
  * @dev:  device the sysfs attribute belongs to
@@ -1436,24 +2044,318 @@ static ssize_t lt7911_mipi_status_show(struct device *dev,
 	return snprintf(buf, PAGE_SIZE, "%d\n", val);
 }
 
+/*
+ * lt7911_reg_access — generic register read/write sysfs interface
+ *
+ * Allows userspace to execute arbitrary Lontium register sequences via a
+ * simple 4-byte-per-command protocol.  Each command is four hex bytes
+ * separated by spaces:
+ *
+ *   <slave> <reg> <data/count> <mask>
+ *
+ * Command encoding (slave byte is 0x86 for the LT7911):
+ *   mask == 0x00  → WRITE reg_addr=<reg>, reg_data=<data>
+ *   mask == 0xFF  → READ  <count> bytes starting at <reg>
+ *   slave == 0x00 && reg == 0x00 && mask == 0x00
+ *                 → DELAY of <data> * 100 ms
+ *
+ * Multiple commands are separated by whitespace (spaces or newlines).
+ * Read results accumulate internally and are returned on the next cat of
+ * the same node.
+ *
+ * Example — DP Lane Error Count sequence:
+ *   echo "86 ff e0 00  86 ee 01 00  86 FF E1 00  86 00 02 FF \
+ *         86 FF F1 00  86 A5 0F 00  86 A5 00 00  00 00 01 00 \
+ *         86 CC 08 FF  86 ff e0 00  86 ee 00 00" \
+ *     > /sys/devices/.../lt7911_reg_access
+ *   cat /sys/devices/.../lt7911_reg_access
+ *     # prints read results as hex bytes
+ */
+
+/* Maximum accumulated read data (bytes) */
+#define LT7911_REG_ACCESS_BUF_SZ  256
+/* Maximum commands per single write (4 bytes each) */
+#define LT7911_REG_ACCESS_MAX_CMDS 64
+
+/* Per-device storage for read results between store→show */
+static u8  lt7911_reg_access_rdbuf[LT7911_REG_ACCESS_BUF_SZ];
+static int lt7911_reg_access_rdlen;
+
+/**
+ * lt7911_reg_access_store - execute a register command sequence.
+ * @dev:   device the sysfs attribute belongs to
+ * @attr:  device attribute descriptor
+ * @buf:   user-space input buffer (hex command string)
+ * @count: number of bytes in @buf
+ *
+ * Parses and executes the command sequence described above.
+ *
+ * Return: @count on success, negative errno on failure.
+ */
+static ssize_t lt7911_reg_access_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	const char *p = buf;
+	unsigned int slave, reg, data, mask;
+	int rc, n, rd_offset = 0;
+	struct dpin_cci_util_i2c_reg_array wr;
+	u8 rd_tmp[32];
+
+	if (!lt7911)
+		return -ENODEV;
+
+	if (!lt7911->lt7911_poweron) {
+		dev_err(dev, "lt7911 not powered on\n");
+		return -ENODEV;
+	}
+
+	if (!lt7911->cci_handle) {
+		dev_err(dev, "cci_handle not available\n");
+		return -ENODEV;
+	}
+
+	/* Clear previous read results */
+	lt7911_reg_access_rdlen = 0;
+	memset(lt7911_reg_access_rdbuf, 0, sizeof(lt7911_reg_access_rdbuf));
+
+	while (*p) {
+		/* Skip whitespace and commas */
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == ',')
+			p++;
+		if (*p == '\0')
+			break;
+
+		/* Parse 4 hex values */
+		n = sscanf(p, "%x %x %x %x", &slave, &reg, &data, &mask);
+		if (n != 4) {
+			dev_err(dev, "reg_access: parse error near '%.20s'\n", p);
+			break;
+		}
+
+		/* Advance past the 4 tokens we just consumed */
+		{
+			int tokens = 0;
+
+			while (tokens < 4 && *p) {
+				/* skip whitespace before token */
+				while (*p == ' ' || *p == '\t' || *p == '\n')
+					p++;
+				/* skip the token itself */
+				while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+					p++;
+				tokens++;
+			}
+		}
+
+		dev_dbg(dev, "reg_access cmd: %02x %02x %02x %02x\n",
+			slave, reg, data, mask);
+
+		/* DELAY command: slave==0 && reg==0 && mask==0 */
+		if (slave == 0x00 && reg == 0x00 && mask == 0x00) {
+			unsigned int delay_ms = data * 100;
+
+			dev_dbg(dev, "reg_access: delay %u ms\n", delay_ms);
+			if (delay_ms > 5000)
+				delay_ms = 5000; /* cap at 5s */
+			msleep(delay_ms);
+			continue;
+		}
+
+		/* READ command: mask == 0xFF */
+		if (mask == 0xFF) {
+			u16 num_bytes = (u16)data;
+
+			if (num_bytes == 0 || num_bytes > 32) {
+				dev_err(dev,
+					"reg_access: invalid read count %u\n",
+					num_bytes);
+				continue;
+			}
+			if (rd_offset + num_bytes > LT7911_REG_ACCESS_BUF_SZ) {
+				dev_err(dev,
+					"reg_access: read buffer full\n");
+				continue;
+			}
+
+			rc = cci_util_lt7911_reg_read_seq(lt7911->cci_handle,
+							  (u8)reg, rd_tmp,
+							  num_bytes);
+			if (rc < 0) {
+				dev_err(dev,
+					"reg_access: read reg 0x%02x len %u failed rc=%d\n",
+					reg, num_bytes, rc);
+			} else {
+				memcpy(&lt7911_reg_access_rdbuf[rd_offset],
+				       rd_tmp, num_bytes);
+				rd_offset += num_bytes;
+			}
+			continue;
+		}
+
+		/* WRITE command: mask == 0x00 (or anything else) */
+		wr.reg_addr  = reg;
+		wr.reg_data  = data;
+		wr.delay     = 0;
+		wr.data_mask = 0;
+
+		rc = cci_util_lt7911_reg_write(lt7911->cci_handle, &wr, 1);
+		if (rc < 0)
+			dev_err(dev,
+				"reg_access: write reg 0x%02x=0x%02x failed rc=%d\n",
+				reg, data, rc);
+	}
+
+	lt7911_reg_access_rdlen = rd_offset;
+	return count;
+}
+
+/**
+ * lt7911_reg_access_show - return accumulated read data from the last command.
+ * @dev:  device the sysfs attribute belongs to
+ * @attr: device attribute descriptor
+ * @buf:  output buffer (PAGE_SIZE bytes)
+ *
+ * Return: number of bytes written to @buf.
+ */
+static ssize_t lt7911_reg_access_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	int i, len = 0;
+
+	if (lt7911_reg_access_rdlen == 0)
+		return snprintf(buf, PAGE_SIZE, "(no data)\n");
+
+	for (i = 0; i < lt7911_reg_access_rdlen; i++) {
+		len += snprintf(buf + len, PAGE_SIZE - len, "%02x ",
+				lt7911_reg_access_rdbuf[i]);
+		if (len >= PAGE_SIZE - 4)
+			break;
+	}
+	len += snprintf(buf + len, PAGE_SIZE - len, "\n");
+	return len;
+}
+
+/**
+ * lt7911_replay_uevent_store - re-emit the DPIN_HOST_INFO uevent on demand.
+ * @dev:   device the sysfs attribute belongs to
+ * @attr:  device attribute descriptor
+ * @buf:   userspace input; any non-zero integer requests a replay
+ * @count: number of bytes in @buf
+ *
+ * Return: @count on success, negative errno on failure.
+ */
+static ssize_t lt7911_replay_uevent_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	int rc, val = 0;
+
+	if (!lt7911)
+		return -ENODEV;
+
+	rc = kstrtoint(buf, 10, &val);
+	if (rc) {
+		dev_err(dev, "replay_uevent: kstrtoint error rc=%d\n", rc);
+		return rc;
+	}
+
+	if (!val)
+		return count;
+
+	mutex_lock(&lt7911->device_lock);
+	if (!lt7911->connected || !lt7911->lt7911_poweron) {
+		mutex_unlock(&lt7911->device_lock);
+		dev_info(dev, "replay_uevent: no active DPIN stream (connected=%d poweron=%d)\n",
+			 lt7911->connected, lt7911->lt7911_poweron);
+		return -ENODEV;
+	}
+	mutex_unlock(&lt7911->device_lock);
+
+	if (!lt7911->cci_handle) {
+		dev_err(dev, "replay_uevent: cci_handle not available\n");
+		return -ENODEV;
+	}
+
+	if (atomic_read(&lt7911->fw_upgrade_in_progress)) {
+		dev_warn(dev, "replay_uevent: firmware upgrade in progress, deferred\n");
+		return -EBUSY;
+	}
+
+	dev_info(dev, "replay_uevent: re-driving info_work to re-emit DPIN_HOST_INFO\n");
+
+	atomic_inc(&lt7911->int_event_cnt);
+	cancel_delayed_work(&lt7911->info_work);
+	queue_delayed_work(system_freezable_wq, &lt7911->info_work,
+			msecs_to_jiffies(LT7911_DRAIN_SETTLE_MS));
+
+	return count;
+}
+
+static ssize_t attention_delay_ms_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	unsigned int delay_ms;
+
+	mutex_lock(&lt7911->device_lock);
+	delay_ms = lt7911->attention_delay_ms;
+	mutex_unlock(&lt7911->device_lock);
+	return sysfs_emit(buf, "%u\n", delay_ms);
+}
+
+static ssize_t attention_delay_ms_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct lt7911uxc_data *lt7911 = dev_get_drvdata(dev);
+	unsigned int delay_ms;
+	int rc;
+
+	rc = kstrtouint(buf, 0, &delay_ms);
+	if (rc)
+		return rc;
+	if (delay_ms > LT7911_ATTENTION_DELAY_MAX_MS)
+		return -ERANGE;
+
+	mutex_lock(&lt7911->device_lock);
+	/* Applies to the next HPD/Attention wait. */
+	lt7911->attention_delay_ms = delay_ms;
+	mutex_unlock(&lt7911->device_lock);
+	return count;
+}
+
+static DEVICE_ATTR_RW(attention_delay_ms);
 static DEVICE_ATTR_RW(firmware_upgrade);
 static DEVICE_ATTR_RW(firmware_debug_flag);
 static DEVICE_ATTR_RW(lt7911_cc_switch);
 static DEVICE_ATTR_RW(lt7911_swap_apply);
 static DEVICE_ATTR_RO(lt7911_dp_traning);
+static DEVICE_ATTR_RO(lt7911_dpcd);
+static DEVICE_ATTR_RO(lt7911_pcr);
+static DEVICE_ATTR_RO(lt7911_dp_lane_error_raw);
 static DEVICE_ATTR_RO(lt7911_hdcp_version);
 static DEVICE_ATTR_RW(lt7911_mipi_status);
 static DEVICE_ATTR_RO(lt7911_stream_info);
+static DEVICE_ATTR_RW(lt7911_reg_access);
+static DEVICE_ATTR_WO(lt7911_replay_uevent);
 
 static struct attribute *lt7911_sysfs_attrs[] = {
+	&dev_attr_attention_delay_ms.attr,
 	&dev_attr_firmware_upgrade.attr,
 	&dev_attr_firmware_debug_flag.attr,
 	&dev_attr_lt7911_cc_switch.attr,
 	&dev_attr_lt7911_swap_apply.attr,
 	&dev_attr_lt7911_dp_traning.attr,
+	&dev_attr_lt7911_dpcd.attr,
+	&dev_attr_lt7911_pcr.attr,
+	&dev_attr_lt7911_dp_lane_error_raw.attr,
 	&dev_attr_lt7911_hdcp_version.attr,
 	&dev_attr_lt7911_mipi_status.attr,
 	&dev_attr_lt7911_stream_info.attr,
+	&dev_attr_lt7911_reg_access.attr,
+	&dev_attr_lt7911_replay_uevent.attr,
 	NULL,
 };
 
@@ -1589,7 +2491,11 @@ static int lt7911uxc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&lt7911->device_lock);
+	lt7911->attention_delay_ms = LT7911_ATTENTION_DELAY_DEFAULT_MS;
 	INIT_DELAYED_WORK(&lt7911->info_work, lt7911_info_work_fn);
+	INIT_DELAYED_WORK(&lt7911->delayed_power_down_work, lt7911_delayed_power_down_work_fn);
+	INIT_DELAYED_WORK(&lt7911->dp_training_check_work,
+			  lt7911_dp_training_check_work_fn);
 	INIT_WORK(&lt7911->dpalt_work, lt7911uxc_dpalt_work_fn);
 	INIT_WORK(&lt7911->fw_upgrade_work, lt7911_fw_upgrade_work_fn);
 	atomic_set(&lt7911->fw_upgrade_in_progress, 0);
@@ -1622,6 +2528,8 @@ static int lt7911uxc_probe(struct platform_device *pdev)
 		if (lt7911->lt7911_gpio0_irq > 0)
 			disable_irq(lt7911->lt7911_gpio0_irq);
 		cancel_delayed_work_sync(&lt7911->info_work);
+		cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
+		cancel_delayed_work_sync(&lt7911->dp_training_check_work);
 		altmode_deregister_client(lt7911->amclient);
 		return rc;
 	}
@@ -1641,6 +2549,8 @@ static int lt7911uxc_probe(struct platform_device *pdev)
 		if (lt7911->lt7911_gpio0_irq > 0)
 			disable_irq(lt7911->lt7911_gpio0_irq);
 		cancel_delayed_work_sync(&lt7911->info_work);
+		cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
+		cancel_delayed_work_sync(&lt7911->dp_training_check_work);
 		altmode_deregister_client(lt7911->amclient);
 		return -EPROBE_DEFER;
 	}
@@ -1661,9 +2571,13 @@ static int lt7911uxc_probe(struct platform_device *pdev)
 		if (lt7911->lt7911_gpio0_irq > 0)
 			disable_irq(lt7911->lt7911_gpio0_irq);
 		cancel_delayed_work_sync(&lt7911->info_work);
+		cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
+		cancel_delayed_work_sync(&lt7911->dp_training_check_work);
 		altmode_deregister_client(lt7911->amclient);
 		return -EPROBE_DEFER;
 	}
+
+	lt7911->ws = wakeup_source_register(NULL, "lt7911uxc");
 
 	dev_dbg(lt7911->dev, "Successfully probed..\n");
 	/*
@@ -1688,8 +2602,10 @@ static int lt7911uxc_remove(struct platform_device *pdev)
 		if (lt7911->lt7911_gpio0_irq > 0)
 			disable_irq(lt7911->lt7911_gpio0_irq);
 		cancel_delayed_work_sync(&lt7911->info_work);
+		cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
 		cancel_work_sync(&lt7911->fw_upgrade_work);
 		cancel_work_sync(&lt7911->dpalt_work);
+		cancel_delayed_work_sync(&lt7911->dp_training_check_work);
 		atomic_set(&lt7911->int_event_cnt, 0);
 		if (lt7911_sysfs_registered) {
 			sysfs_remove_group(&lt7911->dev->kobj, &lt7911_attr_group);
@@ -1700,6 +2616,8 @@ static int lt7911uxc_remove(struct platform_device *pdev)
 		mutex_lock(&lt7911->device_lock);
 		lt7911_power_down(lt7911);
 		mutex_unlock(&lt7911->device_lock);
+		wakeup_source_unregister(lt7911->ws);
+		lt7911->ws = NULL;
 		cci_util_lt7911_put_device(lt7911->cci_handle);
 		lt7911->cci_handle = NULL;
 		usbmux_put_device(lt7911->usbmux_handle);
@@ -1720,9 +2638,15 @@ static int lt7911uxc_suspend(struct device *dev)
 		return -EBUSY;
 	}
 
+	cancel_delayed_work_sync(&lt7911->delayed_power_down_work);
+
 	mutex_lock(&lt7911->device_lock);
-	if (lt7911->cci_handle)
+	if (!lt7911->connected && lt7911->lt7911_poweron) {
+		dev_info(dev, "Suspend with cable detached, powering down LT7911\n");
+		lt7911_power_down(lt7911);
+	} else if (lt7911->cci_handle) {
 		cci_util_lt7911_release_cci(lt7911->cci_handle);
+	}
 	mutex_unlock(&lt7911->device_lock);
 
 	return 0;

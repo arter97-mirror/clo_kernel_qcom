@@ -58,6 +58,10 @@
 
 #define NUM_LOG_PAGES   12
 
+/* extcon specific suppot */
+#define EXTCON_MAX_RETRIES 50
+#define EXTCON_RETRY_DELAY_MS 5000
+
 /* dload specific suppot */
 #define PID_MAGIC_ID		0x71432909
 #define SERIAL_NUM_MAGIC_ID	0x61945374
@@ -673,6 +677,8 @@ struct dwc3_msm {
 	struct device		**pd_devs;
 
 	u32			cap_length;
+	struct delayed_work	extcon_work;
+	int extcon_retry_count;
 };
 
 #define USB_HSPHY_3P3_VOL_MIN		3050000 /* uV */
@@ -3163,7 +3169,7 @@ static int dwc3_msm_modeled_d0_to_d1(struct dwc3_msm *mdwc)
 }
 
 static void dwc3_resume_work(struct work_struct *w);
-
+static void dwc3_msm_check_extcon_prop(struct work_struct *w);
 /*
  * Config Global Distributed Switch Controller (GDSC)
  * to support controller power collapse
@@ -5169,8 +5175,10 @@ static int dwc3_msm_extcon_register(struct dwc3_msm *mdwc)
 
 	for (idx = 0; idx < extcon_cnt; idx++) {
 		edev = extcon_get_edev_by_phandle(mdwc->dev, idx);
-		if (IS_ERR(edev) && PTR_ERR(edev) != -ENODEV)
-			return PTR_ERR(edev);
+		if (IS_ERR(edev) && PTR_ERR(edev) != -ENODEV) {
+			ret = PTR_ERR(edev);
+			goto err_unregister;
+		}
 
 		if (IS_ERR_OR_NULL(edev))
 			continue;
@@ -5216,6 +5224,17 @@ static int dwc3_msm_extcon_register(struct dwc3_msm *mdwc)
 	}
 
 	return 0;
+
+err_unregister:
+	while (--idx >= 0) {
+		if (!mdwc->extcon[idx].edev)
+			continue;
+		extcon_unregister_notifier(mdwc->extcon[idx].edev, EXTCON_USB,
+						&mdwc->extcon[idx].vbus_nb);
+		extcon_unregister_notifier(mdwc->extcon[idx].edev, EXTCON_USB_HOST,
+						&mdwc->extcon[idx].id_nb);
+	}
+	return ret;
 }
 
 static inline const char *dwc3_msm_usb_role_string(enum usb_role role)
@@ -6625,6 +6644,91 @@ static int vbus_regulator_get(struct dwc3_msm *mdwc)
 	return 0;
 }
 
+static void dwc3_msm_check_extcon_prop(struct work_struct *w)
+{
+	struct dwc3_msm	*mdwc = container_of(w, struct dwc3_msm, extcon_work.work);
+	struct device_node *node = mdwc->dev->of_node;
+	int ret = 0;
+
+	if (of_property_read_bool(node, "extcon")) {
+		ret = dwc3_msm_extcon_register(mdwc);
+		if (ret) {
+			if (ret != -EPROBE_DEFER) {
+				dev_err(mdwc->dev, "extcon register failed %d\n",
+						ret);
+				return;
+			}
+
+			if (mdwc->extcon_retry_count < EXTCON_MAX_RETRIES) {
+				mdwc->extcon_retry_count++;
+				schedule_delayed_work(&mdwc->extcon_work,
+						msecs_to_jiffies(EXTCON_RETRY_DELAY_MS));
+			} else {
+				dev_err(mdwc->dev, "extcon register failed after %d retries\n",
+						EXTCON_MAX_RETRIES);
+			}
+			return;
+		}
+
+		/*
+		 * dpdm regulator will be turned on to perform apsd
+		 * (automatic power source detection). dpdm regulator is
+		 * used to float (or high-z) dp/dm lines. Do not reset
+		 * controller/phy if regulator is turned on.
+		 * if dpdm is not present controller can be reset
+		 * as this controller may not be used for charger detection.
+		 */
+		mdwc->dpdm_reg = devm_regulator_get_optional(mdwc->dev,
+				"dpdm");
+		if (IS_ERR(mdwc->dpdm_reg)) {
+			dev_dbg(mdwc->dev, "assume cable is not connected\n");
+			mdwc->dpdm_reg = NULL;
+		}
+
+		if (!mdwc->vbus_active && mdwc->dpdm_reg &&
+				regulator_is_enabled(mdwc->dpdm_reg)) {
+			mdwc->dpdm_nb.notifier_call = dwc_dpdm_cb;
+			regulator_register_notifier(mdwc->dpdm_reg,
+					&mdwc->dpdm_nb);
+		} else {
+			if (!mdwc->role_switch)
+				queue_work(mdwc->sm_usb_wq, &mdwc->sm_work);
+		}
+	}
+
+	if (!mdwc->role_switch && (!mdwc->extcon ||
+			!dwc3_msm_extcon_is_valid_source(mdwc))) {
+		switch (mdwc->dr_mode) {
+		case USB_DR_MODE_OTG:
+			if (of_property_read_bool(node,
+						"qcom,default-mode-host")) {
+				dev_dbg(mdwc->dev, "%s: start host mode\n",
+								__func__);
+				mdwc->id_state = DWC3_ID_GROUND;
+			} else if (of_property_read_bool(node,
+						"qcom,default-mode-none")) {
+				dev_dbg(mdwc->dev, "%s: stay in none mode\n",
+								__func__);
+			} else {
+				dev_dbg(mdwc->dev, "%s: start peripheral mode\n",
+								__func__);
+				mdwc->vbus_active = true;
+			}
+			break;
+		case USB_DR_MODE_HOST:
+			mdwc->id_state = DWC3_ID_GROUND;
+			break;
+		case USB_DR_MODE_PERIPHERAL:
+			fallthrough;
+		default:
+			mdwc->vbus_active = true;
+			break;
+		}
+
+		dwc3_ext_event_notify(mdwc);
+	}
+	mdwc->extcon_retry_count = 0;
+}
 static int dwc3_msm_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node, *dwc3_node;
@@ -6639,6 +6743,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mdwc);
 	mdwc->dev = &pdev->dev;
+	mdwc->extcon_retry_count = 0;
 
 	if ((of_device_is_compatible(dev->of_node, "qcom,dwc3-msm-fw-managed"))) {
 		mdwc->fw_managed_pwr = true;
@@ -6653,6 +6758,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
 	INIT_WORK(&mdwc->sm_work, dwc3_otg_sm_work);
+	INIT_DELAYED_WORK(&mdwc->extcon_work, dwc3_msm_check_extcon_prop);
 	INIT_DELAYED_WORK(&mdwc->perf_vote_work, msm_dwc3_perf_vote_work);
 
 	dwc3_msm_debug_init(mdwc);
@@ -6660,7 +6766,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	mdwc->dwc3_wq = alloc_ordered_workqueue("dwc3_wq", 0);
 	if (!mdwc->dwc3_wq) {
 		pr_err("%s: Unable to create workqueue dwc3_wq\n", __func__);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto put_dbg;
 	}
 
 	/*
@@ -6672,7 +6779,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	mdwc->sm_usb_wq = alloc_ordered_workqueue("k_sm_usb", WQ_FREEZABLE);
 	if (!mdwc->sm_usb_wq) {
 		destroy_workqueue(mdwc->dwc3_wq);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto put_dbg;
 	}
 
 	ret = dwc3_msm_parse_params(pdev, node);
@@ -6745,71 +6853,9 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (of_property_read_bool(node, "extcon")) {
-		ret = dwc3_msm_extcon_register(mdwc);
-		if (ret)
-			goto put_dwc3;
-
-		/*
-		 * dpdm regulator will be turned on to perform apsd
-		 * (automatic power source detection). dpdm regulator is
-		 * used to float (or high-z) dp/dm lines. Do not reset
-		 * controller/phy if regulator is turned on.
-		 * if dpdm is not present controller can be reset
-		 * as this controller may not be used for charger detection.
-		 */
-		mdwc->dpdm_reg = devm_regulator_get_optional(&pdev->dev,
-				"dpdm");
-		if (IS_ERR(mdwc->dpdm_reg)) {
-			dev_dbg(mdwc->dev, "assume cable is not connected\n");
-			mdwc->dpdm_reg = NULL;
-		}
-
-		if (!mdwc->vbus_active && mdwc->dpdm_reg &&
-				regulator_is_enabled(mdwc->dpdm_reg)) {
-			mdwc->dpdm_nb.notifier_call = dwc_dpdm_cb;
-			regulator_register_notifier(mdwc->dpdm_reg,
-					&mdwc->dpdm_nb);
-		} else {
-			if (!mdwc->role_switch)
-				queue_work(mdwc->sm_usb_wq, &mdwc->sm_work);
-		}
-	}
-
-	if (!mdwc->role_switch && (!mdwc->extcon ||
-			!dwc3_msm_extcon_is_valid_source(mdwc))) {
-		switch (mdwc->dr_mode) {
-		case USB_DR_MODE_OTG:
-			if (of_property_read_bool(node,
-						"qcom,default-mode-host")) {
-				dev_dbg(mdwc->dev, "%s: start host mode\n",
-								__func__);
-				mdwc->id_state = DWC3_ID_GROUND;
-			} else if (of_property_read_bool(node,
-						"qcom,default-mode-none")) {
-				dev_dbg(mdwc->dev, "%s: stay in none mode\n",
-								__func__);
-			} else {
-				dev_dbg(mdwc->dev, "%s: start peripheral mode\n",
-								__func__);
-				mdwc->vbus_active = true;
-			}
-			break;
-		case USB_DR_MODE_HOST:
-			mdwc->id_state = DWC3_ID_GROUND;
-			break;
-		case USB_DR_MODE_PERIPHERAL:
-			fallthrough;
-		default:
-			mdwc->vbus_active = true;
-			break;
-		}
-
-		dwc3_ext_event_notify(mdwc);
-	}
 
 	mdwc->force_disconnect = false;
-
+	schedule_delayed_work(&mdwc->extcon_work, 0);
 	/* Add pm_qos with default mode intially */
 	if (mdwc->pm_qos_latency)
 		cpu_latency_qos_add_request(&mdwc->pm_qos_req_dma,
@@ -6819,13 +6865,38 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 put_dwc3:
 	usb_role_switch_unregister(mdwc->role_switch);
+
+err:
+	cancel_delayed_work_sync(&mdwc->extcon_work);
+	msm_dwc3_perf_vote_enable(mdwc, false);
+	/*
+	 * destroy_workqueue() drains, so any pending dwc3_resume_work runs
+	 * here. It reaches dwc3_ext_event_notify() ->
+	 * queue_work(mdwc->sm_usb_wq, &mdwc->sm_work) and, via
+	 * pm_runtime_resume(), __dwc3_msm_resume() ->
+	 * dwc3_msm_update_bus_bw() -> icc_set_bw(mdwc->icc_paths[i]).
+	 * Both must therefore still be valid while dwc3_wq is drained.
+	 *
+	 * Drain dwc3_wq first: resume_work queues onto sm_usb_wq, never the
+	 * other way round. sm_usb_wq is then drained rather than cancelled
+	 * because dwc3_otg_sm_work() re-queues itself, which
+	 * cancel_work_sync() would not cover.
+	 */
+	destroy_workqueue(mdwc->dwc3_wq);
+	destroy_workqueue(mdwc->sm_usb_wq);
+
+	/*
+	 * Release the interconnect paths only once no work can reach them.
+	 * Doing this after the drain also covers the earlier failure paths
+	 * which jump straight to err:, which previously leaked all three
+	 * paths on every -EPROBE_DEFER retry.
+	 */
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
 
-err:
-	destroy_workqueue(mdwc->sm_usb_wq);
-	destroy_workqueue(mdwc->dwc3_wq);
 	usb_put_redriver(mdwc->redriver);
+put_dbg:
+	dwc3_msm_debug_exit(mdwc);
 put_pd:
 	dwc3_msm_modeled_domain_detach(mdwc);
 	return ret;
