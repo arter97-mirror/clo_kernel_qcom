@@ -4207,6 +4207,7 @@ include/linux/uuid.h
 include/linux/verification.h
 include/linux/vermagic.h
 include/linux/vfio.h
+include/linux/vfio_platform.h
 include/linux/vfs.h
 include/linux/vga_switcheroo.h
 include/linux/vgaarb.h

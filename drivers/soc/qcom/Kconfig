@@ -834,6 +834,8 @@ config QCOM_MINIDUMP_HLOS_ENCRYPTION
 	  This enables encryption for HLOS minidump regions.
 	  When enabled, encryption_required and encryption_status fields
 	  in the HLOS SMEM TOC are set to request encryption.
+	  Pstore and ftrace regions (KDMESG, KCONSOLE, KPMSG and KFTRACE)
+	  are routed to a dedicated subsystem TOC without encryption.
 	  If unsure, say no.
 
 config QCOM_MINIDUMP_RM

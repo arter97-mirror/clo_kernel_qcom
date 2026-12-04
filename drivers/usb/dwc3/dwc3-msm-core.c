@@ -80,6 +80,7 @@
 #define DWC3_GUCTL1_RESUME_OPMODE_HS_HOST	BIT(10)
 #define DWC3_GUCTL3_USB20_RETRY_DISABLE	BIT(16)
 #define DWC3_GUSB3PIPECTL_DISRXDETU3	BIT(22)
+#define DWC3_GUCTL_SPRSCTRLTRANSEN	BIT(17)
 
 #define DWC31_LINK_GDBGLTSSM	0xd050
 #define DWC3_GDBGLTSSM_LINKSTATE_MASK	(0xF << 22)
@@ -3497,7 +3498,7 @@ static void handle_gsi_buffer_setup_event(struct dwc3 *dwc)
 	struct dwc3_event_buffer *evt;
 	int i;
 
-	if (!mdwc->gsi_ev_buff)
+	if (!mdwc->dwc3_active || !mdwc->gsi_ev_buff)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
@@ -3537,7 +3538,7 @@ static void handle_gsi_buffer_cleanup_event(struct dwc3 *dwc)
 	struct dwc3_event_buffer *evt;
 	int i;
 
-	if (!mdwc->gsi_ev_buff)
+	if (!mdwc->dwc3_active || !mdwc->gsi_ev_buff)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
@@ -3589,6 +3590,9 @@ static void handle_gsi_buffer_clear_event(struct dwc3 *dwc)
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 	u32 reg;
 	int i;
+
+	if (!mdwc->dwc3_active)
+		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
 		reg = dwc3_msm_read_reg(mdwc->base,
@@ -6541,20 +6545,35 @@ static int dwc3_msm_dwc3_notify(struct notifier_block *nb, unsigned long action,
 	if (!mdwc->dwc3 || dev != &mdwc->dwc3->dev)
 		return NOTIFY_DONE;
 
+	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+
 	switch (action) {
 	case BUS_NOTIFY_BOUND_DRIVER:
 		dev_info(mdwc->dev, "dwc3 core bound\n");
 		mutex_lock(&mdwc->suspend_resume_mutex);
 		mdwc->dwc3_active = true;
 		mutex_unlock(&mdwc->suspend_resume_mutex);
+
+		/*
+		 * mdwc->gsi_ev_buff (and each dwc3_event_buffer) is
+		 * devm_kzalloc'd against dwc->dev, so it is torn down by
+		 * devres as soon as *this* dwc3 core device unbinds -
+		 * independent of the dwc3-msm wrapper's own probe/remove.
+		 * Previously this was only (re)allocated from
+		 * dwc3_msm_core_init() on the wrapper's first probe, so an
+		 * unbind/bind cycle of just the dwc3 core left
+		 * mdwc->gsi_ev_buff pointing at freed memory, and the next
+		 * bind's dwc3_gadget_run_stop() (DWC3_GSI_EVT_BUF_SETUP)
+		 * wrote into it. Re-allocate here on every (re)bind instead.
+		 */
+		if (dwc && !mdwc->gsi_ev_buff)
+			dwc3_gsi_event_buf_alloc(dwc);
 		break;
 
 	case BUS_NOTIFY_UNBIND_DRIVER:
 		dev_info(mdwc->dev, "dwc3 core unbinding, quiescing parent\n");
 
 		if (mdwc->in_host_mode) {
-			struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
-
 			/*
 			 * If we do not resume the xhci, it will not be able
 			 * to gracefully be removed and will need a 15 second
@@ -6582,6 +6601,18 @@ static int dwc3_msm_dwc3_notify(struct notifier_block *nb, unsigned long action,
 		mdwc->dwc3_active = false;
 
 		mutex_unlock(&mdwc->suspend_resume_mutex);
+
+		/*
+		 * 3a. Free the GSI event buffers *before* devres tears down
+		 * the devm_kzalloc'd evt structs/array underneath us (this
+		 * notifier fires before dwc3's ->remove(), so dwc->dev /
+		 * dwc->sysdev are still valid here), and NULL the pointer so
+		 * it can't be dereferenced as dangling memory by
+		 * dwc3_gadget_run_stop() on a subsequent bind.
+		 */
+		if (dwc)
+			handle_gsi_buffer_free_event(dwc);
+		mdwc->gsi_ev_buff = NULL;
 
 		/*
 		 * 4. Cancel pending works synchronously
@@ -7997,6 +8028,16 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 
 		if (mdwc->dis_sending_cm_l1_quirk)
 			mdwc3_dis_sending_cm_l1(mdwc);
+
+		/*
+		 * Some devices are slow in responding to control transfers. Scheduling multiple
+		 * transactions in one microframe/frame can cause these devices to misbehave.
+		 * Enable sparse control so that host controller schedules each phase of a Control
+		 * transfer in different microframes/frames.
+		 */
+		reg = dwc3_msm_read_reg(mdwc->base, DWC3_GUCTL);
+		reg |= DWC3_GUCTL_SPRSCTRLTRANSEN;
+		dwc3_msm_write_reg(mdwc->base, DWC3_GUCTL, reg);
 
 		/*
 		 * Increase Inter-packet delay by 1 UTMI clock cycle (EL_23).
