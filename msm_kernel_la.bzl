@@ -358,6 +358,8 @@ def _define_kernel_dist(
         "{}_headers".format(base_kernel),
         ":{}".format(target),
         ":{}_images".format(target),
+        ":{}_super_image".format(target),
+        ":{}_unsparsed_image".format(target),
         ":{}_merged_kernel_uapi_headers".format(target),
         ":{}_build_config".format(target),
         ":{}_system_dlkm_module_blocklist".format(target),
@@ -380,20 +382,12 @@ def _define_kernel_dist(
     if board_bc_extras:
         msm_dist_targets.append("{}_extra_bootconfig".format(target))
 
-    msm_dist_targets_with_super = msm_dist_targets + select({
-        "//build/kernel/kleaf:microxr_kernel_build_true": [],
-        "//build/kernel/kleaf:microxr_kernel_build_false": [
-            ":{}_super_image".format(target),
-            ":{}_unsparsed_image".format(target),
-        ],
-    })
-
     if define_abi_targets:
         kernel_abi_dist(
             name = "{}_dist".format(target),
             kernel_abi = ":{}_abi".format(target),
             kernel_build_add_vmlinux = False,
-            data = msm_dist_targets_with_super,
+            data = msm_dist_targets,
             dist_dir = dist_dir,
             flat = True,
             wipe_dist_dir = True,
@@ -412,7 +406,7 @@ def _define_kernel_dist(
     else:
         copy_to_dist_dir(
             name = "{}_dist".format(target),
-            data = msm_dist_targets_with_super,
+            data = msm_dist_targets,
             dist_dir = dist_dir,
             flat = True,
             wipe_dist_dir = True,
