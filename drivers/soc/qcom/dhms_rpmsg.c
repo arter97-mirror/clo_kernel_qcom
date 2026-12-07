@@ -515,30 +515,28 @@ static int dhms_send_release_to_all(struct dhms_device *ctx,
  * @ctx: DHMS context
  * @buf: Buffer entry to release
  *
- * This function implements a two-phase buffer release. Phase 1 broadcasts
- * RELEASE to all processors, immediately frees DMA-BUF resources, and moves
- * the buffer entry to ctx->pending_releases for ACK tracking. Phase 2 is
- * handled by dhms_handle_release_ack() which frees the struct once all
- * processors have acknowledged.
+ * This function broadcasts a RELEASE message to all processors and logs that
+ * the release was sent. It does NOT free DMA-BUF resources immediately.
+ * The IOMMU/SMMU mapping is kept alive until all processors acknowledge the
+ * release via RELEASE_ACK, which is handled by dhms_handle_release_ack().
  *
- * Phase 1 (this function):
- *   - Broadcast RELEASE to all processors over GLink.
- *   - Immediately free the DMA-BUF resources (unmap IOVA, detach, put).
- *     The IOMMU mapping is torn down right away — the remote processors
- *     are notified but we do not wait for their ACK before unmapping.
- *   - Move the lightweight dhms_buffer_entry (now with NULL dma-buf
- *     pointers, but still holding client_id + processor_refs) into
- *     ctx->pending_releases for ACK tracking.
+ * The buffer entry remains in ctx->buf_idr after this call so that
+ * dhms_handle_release_ack() can locate it when ACKs arrive.
  *
- * Phase 2 (dhms_handle_release_ack):
- *   - When every processor sends RELEASE_ACK, the entry is removed from
- *     pending_releases, processor_refs are freed, and the struct is kfree'd.
+ * If no processors are registered (or all sends fail), the buffer resources
+ * are freed immediately in this function — no ACKs will ever arrive. In
+ * that case, this function also removes the buffer from ctx->buf_idr
+ * itself, re-validating under ctx->lock that the IDR entry still points
+ * at this exact buf before removing it. This closes a window where the
+ * buffer could otherwise be freed here while a dangling entry remained
+ * in buf_idr (use-after-free/double-free on a later lookup of the same
+ * client_id), and also guards against a concurrent remote-initiated
+ * release (dhms_handle_release_req) racing on the same client_id.
  *
- * If no processors are registered (or all sends fail), the buffer is
- * freed entirely in this function — no ACKs will ever arrive.
- *
- * NOTE: The buffer must already be removed from ctx->buf_idr by the
- * caller before this function is invoked.
+ * NOTE: The caller must NOT remove the buffer from ctx->buf_idr before
+ * invoking this function. Removal from IDR is done either by this
+ * function (immediate-free paths) or by dhms_handle_release_ack() once
+ * all processors have acknowledged.
  */
 static void dhms_release_dmabuf_multi(struct dhms_device *ctx,
 				      struct dhms_buffer_entry *buf)
@@ -553,6 +551,19 @@ static void dhms_release_dmabuf_multi(struct dhms_device *ctx,
 		dev_warn(ctx->dma_dev,
 			"DHMS: Buffer %llu has no processor refs, freeing directly\n",
 			buf->client_id);
+
+		spin_lock_irqsave(&ctx->lock, flags);
+		if (idr_find(&ctx->buf_idr, buf->client_id) == buf) {
+			idr_remove(&ctx->buf_idr, buf->client_id);
+		} else {
+			spin_unlock_irqrestore(&ctx->lock, flags);
+			dev_warn(ctx->dma_dev,
+				 "DHMS: client_id=%llu already released concurrently, skipping duplicate free\n",
+				 buf->client_id);
+			return;
+		}
+		spin_unlock_irqrestore(&ctx->lock, flags);
+
 		dhms_buf_free_resources(buf);
 		kfree(buf);
 		return;
@@ -560,28 +571,29 @@ static void dhms_release_dmabuf_multi(struct dhms_device *ctx,
 
 	send_count = dhms_send_release_to_all(ctx, buf);
 
-	/*
-	 * WORKAROUND: Add a 1ms delay before tearing down the IOMMU mapping.
-	 * TODO: Remove once LMCU firmware  add fix.
-	 *
-	 */
-	if (send_count > 0)
-		usleep_range(1000, 1500);
-
-	dhms_buf_free_resources(buf);
-
 	if (send_count > 0) {
-		spin_lock_irqsave(&ctx->lock, flags);
-		list_add_tail(&buf->release_node, &ctx->pending_releases);
-		spin_unlock_irqrestore(&ctx->lock, flags);
-		dev_dbg(ctx->dma_dev,
-			 "DHMS: Buffer %llu resources freed; RELEASE sent to %d processors — ACKs pending\n",
-			 buf->client_id, send_count);
+		dev_info(ctx->dma_dev,
+			 "DHMS: RELEASE broadcast sent to %d processor(s) for client_id=%llu — SMMU mapping kept, waiting for ACKs\n",
+			 send_count, buf->client_id);
 	} else {
 		dev_err(ctx->dma_dev,
-			 "DHMS: Buffer %llu — failed to send RELEASE to any processor, freeing struct\n",
+			 "DHMS: Buffer %llu — failed to send RELEASE to any processor, freeing resources now\n",
 			 buf->client_id);
+
+		spin_lock_irqsave(&ctx->lock, flags);
+		if (idr_find(&ctx->buf_idr, buf->client_id) == buf) {
+			idr_remove(&ctx->buf_idr, buf->client_id);
+		} else {
+			spin_unlock_irqrestore(&ctx->lock, flags);
+			dev_warn(ctx->dma_dev,
+				 "DHMS: client_id=%llu already released concurrently, skipping duplicate free\n",
+				 buf->client_id);
+			return;
+		}
+		spin_unlock_irqrestore(&ctx->lock, flags);
+
 		dhms_cleanup_processor_refs(buf);
+		dhms_buf_free_resources(buf);
 		kfree(buf);
 	}
 }
@@ -624,10 +636,12 @@ static int dhms_fops_open(struct inode *inode, struct file *filp)
  * @filp: File pointer carrying the per-fd dhms_file_ctx
  *
  * This function releases all buffers imported by this fd that have not been
- * explicitly unmapped. For each buffer it removes it from the IDR and calls
- * dhms_release_dmabuf_multi() to broadcast RELEASE to all processors and
- * free the IOVA immediately. This ensures no buffer leaks when a process
- * exits without calling DHMS_IOC_UNMAP.
+ * explicitly unmapped. For each buffer it calls dhms_release_dmabuf_multi()
+ * to broadcast RELEASE to all processors. The buffer remains in ctx->buf_idr
+ * until all processors acknowledge via RELEASE_ACK, at which point
+ * dhms_handle_release_ack() removes it from the IDR and frees the SMMU
+ * mapping. This ensures no buffer leaks when a process exits without calling
+ * DHMS_IOC_UNMAP.
  *
  * Returns: 0 always
  */
@@ -643,8 +657,6 @@ static int dhms_fops_release(struct inode *inode, struct file *filp)
 	list_for_each_entry_safe(node, tmp_node, &fctx->buf_list, node) {
 		spin_lock_irqsave(&ctx->lock, flags);
 		buf = idr_find(&ctx->buf_idr, node->client_id);
-		if (buf)
-			idr_remove(&ctx->buf_idr, node->client_id);
 		spin_unlock_irqrestore(&ctx->lock, flags);
 		if (buf)
 			dhms_release_dmabuf_multi(ctx, buf);
@@ -752,13 +764,11 @@ static long dhms_fops_ioctl(struct file *filp, unsigned int cmd,
 
 		spin_lock_irqsave(&ctx->lock, flags);
 		buf = idr_find(&ctx->buf_idr, req.client_id);
-		if (buf)
-			idr_remove(&ctx->buf_idr, req.client_id);
 		spin_unlock_irqrestore(&ctx->lock, flags);
 
 		if (!buf) {
 			dev_err(ctx->dma_dev,
-				 "DHMS: UNMAP client_id=%llu already released by remote processor\n",
+				 "DHMS: UNMAP client_id=%llu not found (already released?)\n",
 				 req.client_id);
 			return -ENOENT;
 		}
@@ -914,29 +924,6 @@ static void dhms_handle_release_ack_multi(struct dhms_buffer_entry *buf,
 }
 
 /**
- * dhms_find_buffer_in_pending_releases() - Find buffer in pending_releases list
- * @ctx: DHMS context
- * @client_id: Client ID to search for
- *
- * This function searches the pending_releases list for a buffer entry with
- * a matching client_id. The caller must hold ctx->lock.
- *
- * Returns: Buffer entry if found, NULL otherwise
- */
-static struct dhms_buffer_entry *dhms_find_buffer_in_pending_releases(
-	struct dhms_device *ctx,
-	uint64_t client_id)
-{
-	struct dhms_buffer_entry *buf;
-
-	list_for_each_entry(buf, &ctx->pending_releases, release_node) {
-		if (buf->client_id == client_id)
-			return buf;
-	}
-	return NULL;
-}
-
-/**
  * dhms_handle_release_req() - Handle DHMS_MSG_RELEASE message from a processor
  * @ctx: DHMS context
  * @rpdev: RPMSG device (identifies which processor sent the release request)
@@ -958,11 +945,8 @@ static int dhms_handle_release_req(struct dhms_device *ctx,
 
 	spin_lock_irqsave(&ctx->lock, flags);
 	buf = idr_find(&ctx->buf_idr, msg->client_id);
-	if (buf) {
+	if (buf)
 		idr_remove(&ctx->buf_idr, msg->client_id);
-		if (!list_empty(&buf->release_node))
-			list_del_init(&buf->release_node);
-	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
 	if (!buf) {
@@ -1032,9 +1016,10 @@ send_ack_single:
  * @rpdev: RPMSG device (identifies which processor sent the ACK)
  * @msg: The RELEASE_ACK message
  *
- * This function finds the buffer in pending_releases and updates the ACK
- * state for the processor that sent the RELEASE_ACK. When all processors
- * have acknowledged, the buffer struct is freed.
+ * This function finds the buffer in ctx->buf_idr and updates the ACK state
+ * for the processor that sent the RELEASE_ACK. When all processors have
+ * acknowledged, the SMMU/IOMMU mapping is torn down (dhms_buf_free_resources),
+ * the buffer is removed from the IDR, and the struct is freed.
  */
 static void dhms_handle_release_ack(struct dhms_device *ctx,
 				    struct rpmsg_device *rpdev,
@@ -1046,11 +1031,15 @@ static void dhms_handle_release_ack(struct dhms_device *ctx,
 	bool all_acked = true;
 
 	spin_lock_irqsave(&ctx->lock, flags);
-	buf = dhms_find_buffer_in_pending_releases(ctx, msg->client_id);
+	buf = idr_find(&ctx->buf_idr, msg->client_id);
 	if (!buf) {
 		spin_unlock_irqrestore(&ctx->lock, flags);
+		dev_warn(ctx->dma_dev,
+			 "DHMS: RELEASE_ACK for unknown/already-freed client_id=%llu\n",
+			 msg->client_id);
 		return;
 	}
+
 	dhms_handle_release_ack_multi(buf, rpdev, msg);
 
 	spin_lock(&buf->ref_lock);
@@ -1063,16 +1052,17 @@ static void dhms_handle_release_ack(struct dhms_device *ctx,
 	spin_unlock(&buf->ref_lock);
 
 	if (all_acked)
-		list_del(&buf->release_node);
+		idr_remove(&ctx->buf_idr, buf->client_id);
 
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
 	if (!all_acked)
 		return;
 
-	dev_dbg(ctx->dma_dev,
-		 "DHMS: All RELEASE_ACKs received for buffer %llu — freeing struct\n",
+	dev_info(ctx->dma_dev,
+		 "DHMS: All RELEASE_ACKs received for client_id=%llu — removing SMMU mapping as ACK received from remote side\n",
 		 buf->client_id);
+	dhms_buf_free_resources(buf);
 	dhms_cleanup_processor_refs(buf);
 	kfree(buf);
 }
@@ -1276,10 +1266,12 @@ static int dhms_rpmsg_probe(struct rpmsg_device *rpdev)
  *
  * FIX for use-after-free:
  *
- * This function walks all active buffers (ctx->buf_idr) and pending-release
- * buffers, and for every dhms_processor_entry whose ref->rpdev matches the
- * dying channel, sets ref->rpdev = NULL and ref->ack_state = DHMS_ACK_NODEV.
- *
+ * This function walks all buffers in ctx->buf_idr (which includes both active
+ * buffers and those awaiting RELEASE_ACK) and for every dhms_processor_entry
+ * whose ref->rpdev matches the dying channel, sets ref->rpdev = NULL and
+ * ref->ack_state = DHMS_ACK_NODEV. When the last live processor subsequently
+ * sends RELEASE_ACK, dhms_handle_release_ack() will see all refs as
+ * non-PENDING and proceed with SMMU teardown and cleanup.
  */
 static void dhms_invalidate_processor_refs_for_rpdev(struct dhms_device *ctx,
 						      struct rpmsg_device *rpdev)
@@ -1292,17 +1284,6 @@ static void dhms_invalidate_processor_refs_for_rpdev(struct dhms_device *ctx,
 	spin_lock_irqsave(&ctx->lock, flags);
 
 	idr_for_each_entry(&ctx->buf_idr, buf, id) {
-		spin_lock(&buf->ref_lock);
-		list_for_each_entry(ref, &buf->processor_refs, node) {
-			if (ref->rpdev == rpdev) {
-				ref->rpdev     = NULL;
-				ref->ack_state = DHMS_ACK_NODEV;
-			}
-		}
-		spin_unlock(&buf->ref_lock);
-	}
-
-	list_for_each_entry(buf, &ctx->pending_releases, release_node) {
 		spin_lock(&buf->ref_lock);
 		list_for_each_entry(ref, &buf->processor_refs, node) {
 			if (ref->rpdev == rpdev) {
@@ -1378,7 +1359,6 @@ static int dhms_platform_probe(struct platform_device *pdev)
 
 	spin_lock_init(&ctx->lock);
 	idr_init(&ctx->buf_idr);
-	INIT_LIST_HEAD(&ctx->pending_releases);
 	init_waitqueue_head(&ctx->wait_queue);
 	atomic_set(&ctx->is_removing, 0);
 
@@ -1504,11 +1484,6 @@ static void dhms_platform_remove(struct platform_device *pdev)
 	}
 	idr_destroy(&ctx->buf_idr);
 
-	list_for_each_entry_safe(buf, tmp_buf, &ctx->pending_releases, release_node) {
-		dhms_complete_all_processor_refs(buf);
-		list_del(&buf->release_node);
-		list_add_tail(&buf->release_node, &cleanup_list);
-	}
 	spin_unlock_irqrestore(&ctx->lock, flags);
 
 	spin_lock_irqsave(&ctx->processor_lock, flags);
