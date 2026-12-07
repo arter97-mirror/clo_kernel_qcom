@@ -23,6 +23,11 @@ def define_shikra_tiny():
         name = "shikra_tiny_kernel_aarch64_perf",
         defconfig = ":arch/arm64/configs/shikra_tiny_defconfig",
         pre_defconfig_fragments = [],
+        include_kunit_modules = False,
+        exclude_gki_modules = [
+            "fs/pstore/pstore_blk.ko",
+            "fs/pstore/pstore_zone.ko",
+        ],
         exclude_modules = _SHIKRA_TINY_EXCLUDED_GKI_MODULES,
     )
     native.filegroup(
@@ -37,6 +42,15 @@ def define_shikra_tiny():
     define_consolidated_kernel(
         name = "shikra_tiny_kernel_aarch64_consolidate",
         defconfig = ":arch/arm64/configs/shikra_tiny_defconfig",
+        pre_defconfig_fragments = [
+            ":arch/arm64/configs/consolidate.fragment",
+            ":arch/arm64/configs/shikra_tiny_consolidate.fragment",
+        ],
+        include_kunit_modules = False,
+        exclude_gki_modules = [
+            "fs/pstore/pstore_blk.ko",
+            "fs/pstore/pstore_zone.ko",
+        ],
         exclude_modules = _SHIKRA_TINY_EXCLUDED_GKI_MODULES,
     )
     native.filegroup(

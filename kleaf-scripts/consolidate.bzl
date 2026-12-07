@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//build/bazel_common_rules/dist:dist.bzl", "copy_to_dist_dir")
 load("//build/kernel/kleaf:constants.bzl", "aarch64_outs")
 load(
@@ -15,12 +16,23 @@ def define_consolidated_kernel(
         name = "kernel_aarch64_consolidate",
         defconfig = "//common:arch/arm64/configs/gki_defconfig",
         pre_defconfig_fragments = None,
-        exclude_modules = []):
+        exclude_modules = [],
+        include_kunit_modules = True,
+        exclude_gki_modules = None):
     if pre_defconfig_fragments == None:
         pre_defconfig_fragments = [":arch/arm64/configs/consolidate.fragment"]
+    if exclude_gki_modules == None:
+        exclude_gki_modules = []
 
-    _gki_modules_list = [m for m in get_gki_modules_list("arm64") if m not in exclude_modules]
-    _module_implicit_outs = _gki_modules_list + get_kunit_modules_list("arm64")
+    gki_modules = [
+        module
+        for module in get_gki_modules_list("arm64")
+        if module not in exclude_modules and module not in exclude_gki_modules
+    ]
+
+    module_implicit_outs = list(gki_modules)
+    if include_kunit_modules:
+        module_implicit_outs += get_kunit_modules_list("arm64")
 
     # mostly copied from build/kleaf/common_kernels.bzl:_define_common_kernel().
     # Kept what I could, dropped what I couldn't keep or doesn't make sense,
@@ -46,7 +58,7 @@ def define_consolidated_kernel(
         pre_defconfig_fragments = pre_defconfig_fragments,
         # TODO: make this True to align with gki kernel
         strip_modules = False,
-        module_implicit_outs = _module_implicit_outs,
+        module_implicit_outs = module_implicit_outs,
         collect_unstripped_modules = True,
         keep_module_symvers = True,
         pack_module_env = True,
@@ -73,6 +85,16 @@ def define_consolidated_kernel(
         kernel_build = name,
     )
 
+    system_dlkm_modules_list = "//common:gki_system_dlkm_modules_arm64"
+    if exclude_gki_modules:
+        write_file(
+            name = name + "_gki_system_dlkm_modules",
+            out = name + "_gki_system_dlkm_modules_arm64",
+            # Ensure new line at the end.
+            content = gki_modules + [""],
+        )
+        system_dlkm_modules_list = ":" + name + "_gki_system_dlkm_modules"
+
     kernel_images(
         name = name + "_images",
         kernel_build = name,
@@ -82,7 +104,7 @@ def define_consolidated_kernel(
         build_system_dlkm_flatten = True,
         system_dlkm_fs_types = ["erofs", "ext4"],
         # Keep in sync with build.config.gki* MODULES_LIST
-        modules_list = "//common:gki_system_dlkm_modules_arm64",
+        modules_list = system_dlkm_modules_list,
     )
 
     gki_artifacts(
@@ -111,7 +133,7 @@ def define_consolidated_kernel(
         name = name + "_modules",
         srcs = [
             "{}/{}".format(name, module)
-            for module in (_gki_modules_list or [])
+            for module in gki_modules
         ],
     )
 
