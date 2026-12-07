@@ -171,6 +171,26 @@ static const struct kobj_type lmh_ktype = {
 	.default_groups = lmh_groups,
 };
 
+static int lmh_get_first_avail_cpu(struct device_node *np)
+{
+	struct of_phandle_iterator it;
+	struct device *cpu_dev;
+	int cpu;
+
+	of_phandle_iterator_init(&it, np, "qcom,cpus", NULL, 0);
+	while (of_phandle_iterator_next(&it) == 0) {
+		for_each_possible_cpu(cpu) {
+			cpu_dev = get_cpu_device(cpu);
+			if (cpu_dev && cpu_dev->of_node == it.node) {
+				of_node_put(it.node);
+				return cpu;
+			}
+		}
+	}
+
+	return -ENODEV;
+}
+
 static int lmh_stats_driver_probe(struct platform_device *pdev)
 {
 	struct lmh_cpufreq_thermal_domain *domain;
@@ -178,7 +198,6 @@ static int lmh_stats_driver_probe(struct platform_device *pdev)
 	struct cpufreq_policy *policy;
 	struct device *cpu_dev;
 	struct device *dev = &pdev->dev;
-	struct device_node *dev_phandle;
 	int ret = 0;
 	int cpu = 0;
 
@@ -186,12 +205,11 @@ static int lmh_stats_driver_probe(struct platform_device *pdev)
 	if (!domain)
 		return -ENOMEM;
 
-	dev_phandle = of_parse_phandle(dev->of_node, "qcom,cpu", 0);
-	for_each_possible_cpu(cpu) {
-		cpu_dev = get_cpu_device(cpu);
-		if (cpu_dev && cpu_dev->of_node == dev_phandle)
-			break;
-	}
+	cpu = lmh_get_first_avail_cpu(dev->of_node);
+	if (cpu < 0)
+		return 0;
+	cpu_dev = get_cpu_device(cpu);
+
 
 	policy = cpufreq_cpu_get(cpu);
 	if (!policy) {
@@ -242,6 +260,9 @@ static void lmh_stats_driver_remove(struct platform_device *pdev)
 {
 	struct lmh_cpufreq_thermal_domain *domain = platform_get_drvdata(pdev);
 	struct scmi_device *sdev = cpufreq_get_driver_data();
+
+	if (!domain)
+		return;
 
 	sdev->handle->notify_ops->event_notifier_unregister(sdev->handle, SCMI_PROTOCOL_PERF,
 						SCMI_EVENT_PERFORMANCE_LIMITS_CHANGED,
