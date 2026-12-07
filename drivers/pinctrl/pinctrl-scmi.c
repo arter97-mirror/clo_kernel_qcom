@@ -84,9 +84,7 @@ static int pinctrl_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
 static int pinctrl_gpio_direction_input_wrapper(struct gpio_chip *gc,
 						unsigned int offset)
 {
-	unsigned int gpio = gc->base + offset;
-
-	return pinctrl_gpio_direction_input(gpio);
+	return pinctrl_gpio_direction_input(gc, offset);
 }
 
 static int pinctrl_gpio_get(struct gpio_chip *gc, unsigned int offset)
@@ -116,9 +114,8 @@ static int pinctrl_gpio_direction_output_wrapper(struct gpio_chip *gc,
 						unsigned int offset, int val)
 {
 	int ret;
-	unsigned int gpio = gc->base + offset;
 
-	ret = pinctrl_gpio_direction_output(gpio);
+	ret = pinctrl_gpio_direction_output(gc, offset);
 	if (ret)
 		return ret;
 

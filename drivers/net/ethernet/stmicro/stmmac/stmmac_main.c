@@ -298,8 +298,7 @@ void stmmac_global_err(struct stmmac_priv *priv)
 
 void stmmac_handle_switch_reset(struct stmmac_priv *priv)
 {
-	if (netif_running(priv->dev) &&
-	    !test_bit(STMMAC_RESET_REQUESTED, &priv->state))
+	if (netif_running(priv->dev))
 		stmmac_global_err(priv);
 }
 EXPORT_SYMBOL_GPL(stmmac_handle_switch_reset);
@@ -1004,10 +1003,31 @@ static void stmmac_fpe_link_state_handle(struct stmmac_priv *priv, bool is_up)
 	}
 }
 
+static void stmmac_safety_feat_configuration(struct stmmac_priv *priv, bool en)
+{
+	if (priv->dma_cap.asp && priv->sfty_irq > 0) {
+		if (en) {
+			netdev_info(priv->dev, "Enabling Safety Features\n");
+			stmmac_safety_feat_config(priv, priv->ioaddr, priv->dma_cap.asp,
+						  priv->plat->safety_feat_cfg);
+		} else {
+			netdev_info(priv->dev, "Disabling Safety Features\n");
+			struct stmmac_safety_feature_cfg disable_cfg = {};
+
+			stmmac_safety_feat_config(priv, priv->ioaddr,
+						  priv->dma_cap.asp, &disable_cfg);
+		}
+	} else {
+		netdev_info(priv->dev, "No Safety Features support found\n");
+	}
+}
+
 static void stmmac_mac_link_down(struct phylink_config *config,
 				 unsigned int mode, phy_interface_t interface)
 {
 	struct stmmac_priv *priv = netdev_priv(to_net_dev(config->dev));
+
+	stmmac_safety_feat_configuration(priv, false);
 
 	if (priv->plat->safety_irq)
 		priv->plat->safety_irq(priv, false);
@@ -1178,6 +1198,8 @@ static void stmmac_mac_link_up(struct phylink_config *config,
 	/*enable safety feature after physical link is up*/
 	if (priv->plat->safety_irq)
 		priv->plat->safety_irq(priv, true);
+
+	stmmac_safety_feat_configuration(priv, true);
 }
 
 static const struct phylink_mac_ops stmmac_phylink_mac_ops = {
@@ -1990,7 +2012,7 @@ static void __free_dma_rx_desc_resources(struct stmmac_priv *priv,
 	/* Release the DMA RX socket buffers */
 	if (rx_q->xsk_pool)
 		dma_free_rx_xskbufs(priv, dma_conf, queue);
-	else
+	else if (rx_q->buf_pool)
 		dma_free_rx_skbufs(priv, dma_conf, queue);
 
 	rx_q->buf_alloc_num = 0;
@@ -2040,7 +2062,8 @@ static void __free_dma_tx_desc_resources(struct stmmac_priv *priv,
 	void *addr;
 
 	/* Release the DMA TX socket buffers */
-	dma_free_tx_skbufs(priv, dma_conf, queue);
+	if (tx_q->tx_skbuff_dma && tx_q->tx_skbuff)
+		dma_free_tx_skbufs(priv, dma_conf, queue);
 
 	if (priv->extend_desc) {
 		size = sizeof(struct dma_extended_desc);
@@ -2616,9 +2639,13 @@ static void stmmac_bump_dma_threshold(struct stmmac_priv *priv, u32 chan)
  * @priv: driver private structure
  * @budget: napi budget limiting this functions packet handling
  * @queue: TX queue index
+ * @pending_packets: signal to arm the TX coal timer
  * Description: it reclaims the transmit resources after transmission completes.
+ * If some packets still needs to be handled, due to TX coalesce, set
+ * pending_packets to true to make NAPI arm the TX coal timer.
  */
-static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue)
+static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue,
+			   bool *pending_packets)
 {
 	struct stmmac_tx_queue *tx_q = &priv->dma_conf.tx_queue[queue];
 	struct stmmac_txq_stats *txq_stats = &priv->xstats.txq_stats[queue];
@@ -2778,7 +2805,7 @@ static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue)
 
 	/* We still have pending packets, let's call for a new scheduling */
 	if (tx_q->dirty_tx != tx_q->cur_tx)
-		stmmac_tx_timer_arm(priv, queue);
+		*pending_packets = true;
 
 	u64_stats_update_begin(&txq_stats->napi_syncp);
 	u64_stats_add(&txq_stats->napi.tx_packets, tx_packets);
@@ -3086,13 +3113,27 @@ static void stmmac_tx_timer_arm(struct stmmac_priv *priv, u32 queue)
 {
 	struct stmmac_tx_queue *tx_q = &priv->dma_conf.tx_queue[queue];
 	u32 tx_coal_timer = priv->tx_coal_timer[queue];
+	struct stmmac_channel *ch;
+	struct napi_struct *napi;
 
 	if (!tx_coal_timer)
 		return;
 
-	hrtimer_start(&tx_q->txtimer,
-		      STMMAC_COAL_TIMER(tx_coal_timer),
-		      HRTIMER_MODE_REL);
+	ch = &priv->channel[tx_q->queue_index];
+	napi = tx_q->xsk_pool ? &ch->rxtx_napi : &ch->tx_napi;
+
+	/* Arm timer only if napi is not already scheduled.
+	 * Try to cancel any timer if napi is scheduled, timer will be armed
+	 * again in the next scheduled napi.
+	 */
+	if (unlikely(!napi_is_scheduled(napi))) {
+		if (unlikely(!(hrtimer_active(&tx_q->txtimer))))
+			hrtimer_start(&tx_q->txtimer,
+				      STMMAC_COAL_TIMER(tx_coal_timer),
+				      HRTIMER_MODE_REL);
+	} else {
+		hrtimer_try_to_cancel(&tx_q->txtimer);
+	}
 }
 
 /**
@@ -3355,17 +3396,6 @@ static void stmmac_mtl_configuration(struct stmmac_priv *priv)
 		stmmac_mac_config_rss(priv);
 }
 
-static void stmmac_safety_feat_configuration(struct stmmac_priv *priv)
-{
-	if (priv->dma_cap.asp) {
-		netdev_info(priv->dev, "Enabling Safety Features\n");
-		stmmac_safety_feat_config(priv, priv->ioaddr, priv->dma_cap.asp,
-					  priv->plat->safety_feat_cfg);
-	} else {
-		netdev_info(priv->dev, "No Safety Features support found\n");
-	}
-}
-
 static int stmmac_fpe_start_wq(struct stmmac_priv *priv)
 {
 	char *name;
@@ -3439,8 +3469,18 @@ static int stmmac_hw_setup(struct net_device *dev, bool ptp_register)
 	/* Initialize MTL*/
 	stmmac_mtl_configuration(priv);
 
-	/* Initialize Safety Features */
-	stmmac_safety_feat_configuration(priv);
+	/* Apply the RX packet parser table */
+	if (priv->tc_entries) {
+		ret = stmmac_rxp_config(priv, priv->hw->pcsr, priv->tc_entries,
+					priv->tc_entries_max);
+		if (ret)
+			return ret;
+	}
+
+	/* Disable and drain FuSa HW before IRQ registration to prevent
+	 * a default-enabled safety IRQ storm during request_irq().
+	 */
+	stmmac_safety_feat_configuration(priv, false);
 
 	ret = stmmac_rx_ipc(priv, priv->hw);
 	if (!ret) {
@@ -3531,6 +3571,8 @@ static int stmmac_hw_setup(struct net_device *dev, bool ptp_register)
 
 	/* Start the ball rolling... */
 	stmmac_start_all_dma(priv);
+
+	stmmac_set_hw_vlan_mode(priv, priv->hw);
 
 	if (priv->dma_cap.fpesel) {
 		stmmac_fpe_start_wq(priv);
@@ -4953,13 +4995,14 @@ static unsigned int stmmac_rx_buf2_len(struct stmmac_priv *priv,
 	if (!priv->sph)
 		return 0;
 
-	/* Not last descriptor */
-	if (status & rx_not_ls)
+	/* Not GMAC4/XGMAC and not last descriptor */
+	if (!priv->plat->has_gmac4 && !priv->plat->has_xgmac &&
+	    (status & rx_not_ls))
 		return priv->dma_conf.dma_buf_sz;
 
+	/* GMAC4/XGMAC or last descriptor */
 	plen = stmmac_get_rx_frame_len(priv, p, coe);
 
-	/* Last descriptor */
 	return plen - len;
 }
 
@@ -5198,7 +5241,12 @@ static void stmmac_dispatch_skb_zc(struct stmmac_priv *priv, u32 queue,
 	}
 
 	stmmac_get_rx_hwtstamp(priv, p, np, skb);
-	stmmac_rx_vlan(priv->dev, skb);
+	if (priv->hw->hw_vlan_en)
+		/* MAC level stripping. */
+		stmmac_rx_hw_vlan(priv, priv->hw, p, skb);
+	else
+		/* Driver level stripping. */
+		stmmac_rx_vlan(priv->dev, skb);
 	skb->protocol = eth_type_trans(skb, priv->dev);
 
 	if (unlikely(!coe) || !stmmac_has_ip_ethertype(skb))
@@ -5387,7 +5435,7 @@ read_again:
 			err_status = stmmac_check_rx_err_status(priv, &priv->xstats, p,
 								priv->rx_err_log_threshold);
 			if (unlikely(err_status == rx_pkt_error) && priv->plat->report_uevents) {
-				priv->plat->report_uevents(priv, FUSA_ERROR);
+				queue_work(priv->wq, &priv->uevent_work);
 				err_status = discard_frame;
 			}
 		}
@@ -5570,6 +5618,8 @@ read_again:
 		if (unlikely(status & dma_own))
 			break;
 
+		dma_rmb();
+
 		next_entry = STMMAC_NEXT_ENTRY(rx_q->cur_rx,
 					       priv->dma_conf.dma_rx_size);
 		if (unlikely(next_entry == rx_q->dirty_rx))
@@ -5591,7 +5641,7 @@ read_again:
 			err_status = stmmac_check_rx_err_status(priv, &priv->xstats, p,
 								priv->rx_err_log_threshold);
 			if (unlikely(err_status == rx_pkt_error) && priv->plat->report_uevents) {
-				priv->plat->report_uevents(priv, FUSA_ERROR);
+				queue_work(priv->wq, &priv->uevent_work);
 				err_status = discard_frame;
 			}
 		}
@@ -5743,7 +5793,14 @@ drain_data:
 		/* Got entire packet into SKB. Finish it. */
 
 		stmmac_get_rx_hwtstamp(priv, p, np, skb);
-		stmmac_rx_vlan(priv->dev, skb);
+
+		if (priv->hw->hw_vlan_en)
+			/* MAC level stripping. */
+			stmmac_rx_hw_vlan(priv, priv->hw, p, skb);
+		else
+			/* Driver level stripping. */
+			stmmac_rx_vlan(priv->dev, skb);
+
 		skb->protocol = eth_type_trans(skb, priv->dev);
 
 		if (unlikely(!coe) || !stmmac_has_ip_ethertype(skb) ||
@@ -5819,6 +5876,7 @@ static int stmmac_napi_poll_tx(struct napi_struct *napi, int budget)
 		container_of(napi, struct stmmac_channel, tx_napi);
 	struct stmmac_priv *priv = ch->priv_data;
 	struct stmmac_txq_stats *txq_stats;
+	bool pending_packets = false;
 	u32 chan = ch->index;
 	int work_done;
 
@@ -5827,7 +5885,7 @@ static int stmmac_napi_poll_tx(struct napi_struct *napi, int budget)
 	u64_stats_inc(&txq_stats->napi.poll);
 	u64_stats_update_end(&txq_stats->napi_syncp);
 
-	work_done = stmmac_tx_clean(priv, budget, chan);
+	work_done = stmmac_tx_clean(priv, budget, chan, &pending_packets);
 	work_done = min(work_done, budget);
 
 	if (work_done < budget && napi_complete_done(napi, work_done)) {
@@ -5838,6 +5896,10 @@ static int stmmac_napi_poll_tx(struct napi_struct *napi, int budget)
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
 
+	/* TX still have packet to handle, check if we need to arm tx timer */
+	if (pending_packets)
+		stmmac_tx_timer_arm(priv, chan);
+
 	return work_done;
 }
 
@@ -5846,6 +5908,7 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
 	struct stmmac_channel *ch =
 		container_of(napi, struct stmmac_channel, rxtx_napi);
 	struct stmmac_priv *priv = ch->priv_data;
+	bool tx_pending_packets = false;
 	int rx_done, tx_done, rxtx_done;
 	struct stmmac_rxq_stats *rxq_stats;
 	struct stmmac_txq_stats *txq_stats;
@@ -5861,7 +5924,7 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
 	u64_stats_inc(&txq_stats->napi.poll);
 	u64_stats_update_end(&txq_stats->napi_syncp);
 
-	tx_done = stmmac_tx_clean(priv, budget, chan);
+	tx_done = stmmac_tx_clean(priv, budget, chan, &tx_pending_packets);
 	tx_done = min(tx_done, budget);
 
 	rx_done = stmmac_rx_zc(priv, budget, chan);
@@ -5885,6 +5948,10 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
 		stmmac_enable_dma_irq(priv, priv->ioaddr, chan, 1, 1);
 		spin_unlock_irqrestore(&ch->lock, flags);
 	}
+
+	/* TX still have packet to handle, check if we need to arm tx timer */
+	if (tx_pending_packets)
+		stmmac_tx_timer_arm(priv, chan);
 
 	return min(rxtx_done, budget - 1);
 }
@@ -6039,6 +6106,13 @@ static int stmmac_set_features(struct net_device *netdev,
 		for (chan = 0; chan < priv->plat->rx_queues_to_use; chan++)
 			stmmac_enable_sph(priv, priv->ioaddr, sph_en, chan);
 	}
+
+	if (features & NETIF_F_HW_VLAN_CTAG_RX)
+		priv->hw->hw_vlan_en = true;
+	else
+		priv->hw->hw_vlan_en = false;
+
+	stmmac_set_hw_vlan_mode(priv, priv->hw);
 
 	return 0;
 }
@@ -6338,15 +6412,34 @@ static int stmmac_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 	}
 
 	stmmac_enable_all_queues(priv);
+	stmmac_enable_all_dma_irq(priv);
 	return ret;
 }
 
 static LIST_HEAD(stmmac_block_cb_list);
 
+/**
+ * stmmac_hw_accessible - check whether MAC/MTL/DMA registers may be touched
+ * @priv: driver private structure
+ * Description: the register space is clock/power gated while the netdev is
+ * closed (stmmac_release() drops the runtime PM reference) and once
+ * stmmac_suspend() has detached it. A CPU access in that state is a NoC
+ * time-out on ps_eth, which is fatal on this platform.
+ * Must be called with priv->lock held: stmmac_suspend() detaches the netdev
+ * under that lock before the clocks/power domain are gated, so a true result
+ * stays valid until the lock is dropped.
+ */
+bool stmmac_hw_accessible(struct stmmac_priv *priv)
+{
+	return netif_running(priv->dev) && netif_device_present(priv->dev) &&
+	       !test_bit(STMMAC_DOWN, &priv->state);
+}
+
 static int stmmac_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 			   void *type_data)
 {
 	struct stmmac_priv *priv = netdev_priv(ndev);
+	int ret;
 
 	switch (type) {
 	case TC_QUERY_CAPS:
@@ -6357,9 +6450,22 @@ static int stmmac_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 						  stmmac_setup_tc_block_cb,
 						  priv, priv, true);
 	case TC_SETUP_QDISC_CBS:
-		return stmmac_tc_setup_cbs(priv, priv, type_data);
+		/* tc_setup_cbs() only touches registers if the hardware is
+		 * accessible; otherwise it updates the cached queue config,
+		 * which stmmac_hw_setup() programs on the next open/resume.
+		 */
+		mutex_lock(&priv->lock);
+		ret = stmmac_tc_setup_cbs(priv, priv, type_data);
+		mutex_unlock(&priv->lock);
+		return ret;
 	case TC_SETUP_QDISC_TAPRIO:
-		return stmmac_tc_setup_taprio(priv, priv, type_data);
+		mutex_lock(&priv->lock);
+		if (!stmmac_hw_accessible(priv))
+			ret = -ENETDOWN;
+		else
+			ret = stmmac_tc_setup_taprio(priv, priv, type_data);
+		mutex_unlock(&priv->lock);
+		return ret;
 	case TC_SETUP_QDISC_ETF:
 		return stmmac_tc_setup_etf(priv, priv, type_data);
 	default:
@@ -7847,6 +7953,10 @@ int stmmac_dvr_probe(struct device *device,
 #ifdef STMMAC_VLAN_TAG_USED
 	/* Both mac100 and gmac support receive VLAN tag detection */
 	ndev->features |= NETIF_F_HW_VLAN_CTAG_RX | NETIF_F_HW_VLAN_STAG_RX;
+	if (priv->plat->has_gmac4 || priv->plat->has_xgmac) {
+		ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_RX;
+		priv->hw->hw_vlan_en = true;
+	}
 	if (priv->dma_cap.vlhash) {
 		ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 		ndev->features |= NETIF_F_HW_VLAN_STAG_FILTER;
@@ -7900,6 +8010,7 @@ int stmmac_dvr_probe(struct device *device,
 	stmmac_napi_add(ndev);
 
 	mutex_init(&priv->lock);
+	rwlock_init(&priv->ptp_lock);
 
 	/* If a specific clk_csr value is passed from the platform
 	 * this means that the CSR Clock Range selection cannot be
@@ -8183,10 +8294,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->addr = page_pool_get_dma_addr(buf->page);
-				if (!buf->addr) {
-					pr_err("buf->addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 			}
 
 			if (priv->sph && !buf->sec_page) {
@@ -8195,10 +8302,6 @@ static void stmmac_reinit_rx_buffers(struct stmmac_priv *priv, struct stmmac_dma
 					goto err_reinit_rx_buffers;
 
 				buf->sec_addr = page_pool_get_dma_addr(buf->sec_page);
-				if (!buf->sec_addr) {
-					pr_err("buf->sec_addr is NULL\n");
-					goto err_reinit_rx_buffers;
-				}
 				stmmac_set_desc_sec_addr(priv, p, buf->sec_addr, true);
 			} else {
 				buf->sec_page = NULL;

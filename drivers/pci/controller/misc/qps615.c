@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-/* Copyright (c) 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved. */
 /* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries. */
 
 #include <linux/firmware.h>
@@ -124,25 +123,25 @@ int qps615_switch_init(struct i2c_client *client, struct qps615_switch_i2c *qps6
 	while (pos < (qps615->fw_data + qps615->size)) {
 		set = (struct pcie_switch_i2c_setting *)pos;
 
-		ret = qps615_switch_i2c_write(client, set->slv_addr, set->reg_addr, set->val);
+		ret = qps615_switch_i2c_write(client, client->addr, set->reg_addr, set->val);
 		if (ret) {
 			dev_err(&client->dev,
 				"I2c write failed for slv addr:%x at addr%x with val %x ret %d\n",
-				set->slv_addr, set->reg_addr, set->val, ret);
+				client->addr, set->reg_addr, set->val, ret);
 			goto err;
 		}
 
-		ret = qps615_switch_i2c_read(client,  set->slv_addr, set->reg_addr, &val);
+		ret = qps615_switch_i2c_read(client, client->addr, set->reg_addr, &val);
 		if (ret) {
 			dev_err(&client->dev, "I2c read failed for slv addr:%x at addr%x ret %d\n",
-				set->slv_addr, set->reg_addr, ret);
+				client->addr, set->reg_addr, ret);
 			goto err;
 		}
 
 		if (set->val != val) {
 			dev_err(&client->dev,
 				"I2c read's mismatch for slv:%x at addr%x exp%d got%d\n",
-				set->slv_addr, set->reg_addr, set->val, val);
+				client->addr, set->reg_addr, set->val, val);
 			goto err;
 		}
 		pos += sizeof(struct pcie_switch_i2c_setting);

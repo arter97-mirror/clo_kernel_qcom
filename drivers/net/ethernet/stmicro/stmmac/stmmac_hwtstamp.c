@@ -122,7 +122,6 @@ static int init_systime(void __iomem *ioaddr, u32 sec, u32 nsec)
 static int config_addend(void __iomem *ioaddr, u32 addend)
 {
 	u32 value;
-	int limit;
 
 	writel(addend, ioaddr + PTP_TAR);
 	/* issue command to update the addend value */
@@ -131,23 +130,15 @@ static int config_addend(void __iomem *ioaddr, u32 addend)
 	writel(value, ioaddr + PTP_TCR);
 
 	/* wait for present addend update to complete */
-	limit = 10;
-	while (limit--) {
-		if (!(readl(ioaddr + PTP_TCR) & PTP_TCR_TSADDREG))
-			break;
-		mdelay(10);
-	}
-	if (limit < 0)
-		return -EBUSY;
-
-	return 0;
+	return readl_poll_timeout_atomic(ioaddr + PTP_TCR, value,
+					 !(value & PTP_TCR_TSADDREG),
+					 10, 100000);
 }
 
 static int adjust_systime(void __iomem *ioaddr, u32 sec, u32 nsec,
 		int add_sub, int gmac4)
 {
 	u32 value;
-	int limit;
 
 	if (add_sub) {
 		/* If the new sec value needs to be subtracted with
@@ -174,30 +165,28 @@ static int adjust_systime(void __iomem *ioaddr, u32 sec, u32 nsec,
 	writel(value, ioaddr + PTP_TCR);
 
 	/* wait for present system time adjust/update to complete */
-	limit = 10;
-	while (limit--) {
-		if (!(readl(ioaddr + PTP_TCR) & PTP_TCR_TSUPDT))
-			break;
-		mdelay(10);
-	}
-	if (limit < 0)
-		return -EBUSY;
-
-	return 0;
+	return readl_poll_timeout_atomic(ioaddr + PTP_TCR, value,
+					 !(value & PTP_TCR_TSUPDT),
+					 10, 100000);
 }
 
-static void get_systime(void __iomem *ioaddr, u64 *systime)
+static void get_systime(struct stmmac_priv *priv, void __iomem *ioaddr, u64 *systime)
 {
 	u64 ns, sec0, sec1;
+	void __iomem *systimeaddr = ioaddr;
+
+	/* Qualcomm HW Errata resolution*/
+	if (priv->plat->dwxgmac_addrs && priv->plat->dwxgmac_addrs->systime_base)
+		systimeaddr = priv->ioaddr + priv->plat->dwxgmac_addrs->systime_base;
 
 	/* Get the TSS value */
-	sec1 = readl_relaxed(ioaddr + PTP_STSR);
+	sec1 = readl_relaxed(systimeaddr + PTP_STSR);
 	do {
 		sec0 = sec1;
 		/* Get the TSSS value */
-		ns = readl_relaxed(ioaddr + PTP_STNSR);
+		ns = readl_relaxed(systimeaddr + PTP_STNSR);
 		/* Get the TSS value */
-		sec1 = readl_relaxed(ioaddr + PTP_STSR);
+		sec1 = readl_relaxed(systimeaddr + PTP_STSR);
 	} while (sec0 != sec1);
 
 	if (systime)

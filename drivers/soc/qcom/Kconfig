@@ -42,6 +42,14 @@ config QCOM_CPR
 	  To compile this driver as a module, choose M here: the module will
 	  be called qcom-cpr
 
+config TGBMON
+	bool "TGBMon Driver"
+	help
+	  Enables the Qualcomm TGBMon hardware monitoring driver
+	  Handles ZM and M interrupt events from GFX and NSP power rails
+	  Queues rail DCVS state change events for userspace consumption
+	  Exposes events via a misc device for debugging and analysis.
+
 config QCOM_GENI_SE
 	tristate "QCOM GENI Serial Engine Driver"
 	depends on ARCH_QCOM || COMPILE_TEST

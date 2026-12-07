@@ -493,6 +493,7 @@ static uint32_t tmecrashdump_address_offset;
 static uint64_t qseelog_shmbridge_handle;
 static struct encrypted_log_info enc_qseelog_info;
 static struct encrypted_log_info enc_tzlog_info;
+static DEFINE_MUTEX(tzdbg_lock);
 
 /*
  * Debugfs data structure and functions
@@ -1346,6 +1347,7 @@ static ssize_t tzdbg_fs_read_encrypted(int tz_id, char __user *buf,
 		return ret;
 	}
 
+	mutex_lock(&tzdbg_lock);
 	if (!stat->display_len) {
 		if (tz_id == TZDBG_QSEE_LOG)
 			stat->display_len = _disp_encrpted_log_stats(
@@ -1367,6 +1369,8 @@ static ssize_t tzdbg_fs_read_encrypted(int tz_id, char __user *buf,
 				count);
 	stat->display_offset += ret;
 	stat->display_len -= ret;
+	mutex_unlock(&tzdbg_lock);
+
 	pr_debug("ret = %d, offset = %d\n", ret, (int)(*offp));
 	pr_debug("display_len = %lu, offset = %lu\n",
 			stat->display_len, stat->display_offset);
@@ -1376,15 +1380,12 @@ static ssize_t tzdbg_fs_read_encrypted(int tz_id, char __user *buf,
 static ssize_t tzdbg_fs_read(struct file *file, char __user *buf,
 	size_t count, loff_t *offp)
 {
-	struct seq_file *seq = file->private_data;
 	int tz_id = TZDBG_STATS_MAX;
 
-	if (seq)
-		tz_id = *(int *)(seq->private);
-	else {
-		pr_err("%s: Seq data null unable to proceed\n", __func__);
-		return 0;
-	}
+	tz_id = *(int *)((struct seq_file *)file->private_data)->private;
+
+	if (tz_id < 0 || tz_id >= TZDBG_STATS_MAX)
+		return -EINVAL;
 
 	if (!tzdbg.is_encrypted_log_enabled ||
 	    (tz_id == TZDBG_HYP_GENERAL || tz_id == TZDBG_HYP_LOG)
@@ -1396,7 +1397,12 @@ static ssize_t tzdbg_fs_read(struct file *file, char __user *buf,
 
 static int tzdbg_procfs_open(struct inode *inode, struct file *file)
 {
-	return single_open(file, NULL, pde_data(inode));
+	void *data = pde_data(inode);
+
+	if (!data)
+		return -EINVAL;
+
+	return single_open(file, NULL, data);
 }
 
 static int tzdbg_procfs_release(struct inode *inode, struct file *file)

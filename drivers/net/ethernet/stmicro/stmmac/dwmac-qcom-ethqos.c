@@ -118,6 +118,7 @@
 
 /* MACSEC WRAPPER bits */
 #define MACSEC_BIT_DATA_BYPASS		BIT(2)
+#define MACSEC_PWR_ON_RESET		BIT(9)
 
 #define SGMII_10M_RX_CLK_DVDR			0x31
 
@@ -445,6 +446,7 @@ static const struct ethqos_emac_driver_data emac_v6_6_1_data = {
 		.mtl_chan_base = 0x00008000,
 		.mtl_chan_offset =  0x00001000,
 		.timestamp_base = 0x00007000,
+		.systime_base = 0x00006000,
 		.pps_base = 0x00007080,
 		.pps_offset = 0x10,
 	},
@@ -764,9 +766,11 @@ static void ethqos_force_macsec_bypass(struct qcom_ethqos *ethqos)
 		return;
 
 	val = readl_relaxed(macsec_base + MACSEC_CTRL0_OFFSET);
+	val |= MACSEC_PWR_ON_RESET;
+	writel_relaxed(val, macsec_base + MACSEC_CTRL0_OFFSET);
 
+	val = readl_relaxed(macsec_base + MACSEC_CTRL0_OFFSET);
 	val |= MACSEC_BIT_DATA_BYPASS;
-
 	writel_relaxed(val, macsec_base + MACSEC_CTRL0_OFFSET);
 }
 
@@ -870,6 +874,9 @@ static int  ethqos_configure_5gbaser(struct qcom_ethqos *ethqos)
 	rgmii_updatel(ethqos, RGMII_CONFIG2_RGMII_CLK_SEL_CFG,
 		      RGMII_CONFIG2_RGMII_CLK_SEL_CFG,
 		      RGMII_IO_MACRO_CONFIG2);
+
+	if (ethqos->has_macsec)
+		ethqos_force_macsec_bypass(ethqos);
 
 	return 0;
 }
@@ -1303,12 +1310,17 @@ static int qcom_ethqos_hdma_cfg(struct platform_device *pdev, struct plat_stmmac
 static int ethqos_xpcs_init(struct stmmac_priv *priv)
 {
 	struct device_node *xpcs_node;
+	int ret = 0;
 
 	xpcs_node = of_parse_phandle(priv->device->of_node, "qcom-xpcs-handle", 0);
 
 	priv->hw->phylink_pcs = qcom_xpcs_create(xpcs_node, priv->plat->phy_interface);
-	if (IS_ERR_OR_NULL(priv->hw->phylink_pcs))
-		return -ENODEV;
+	if (IS_ERR_OR_NULL(priv->hw->phylink_pcs)) {
+		ret = IS_ERR(priv->hw->phylink_pcs) ?
+			  PTR_ERR(priv->hw->phylink_pcs) : -ENODEV;
+		priv->hw->phylink_pcs = NULL;
+		return ret;
+	}
 
 	return 0;
 }

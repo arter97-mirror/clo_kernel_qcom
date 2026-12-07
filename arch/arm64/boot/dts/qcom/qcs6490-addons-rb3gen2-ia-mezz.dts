@@ -245,6 +245,12 @@
 		vdda-supply = <&qps615_rc0_resx_vreg>;
 		status = "okay";
 	};
+
+	qps615_rc1_switch: pcie-switch-1@77 {
+		compatible = "qcom,switch-i2c";
+		reg = <0x77>;
+		status = "okay";
+	};
 };
 
 &i2c2 {
@@ -287,11 +293,6 @@
 		};
 	};
 
-	qps615_rc1_switch: pcie-switch-1@77 {
-		compatible = "qcom,switch-i2c";
-		reg = <0x77>;
-		status = "okay";
-	};
 };
 
 &lpass_rx_swr_clk {
@@ -433,6 +434,10 @@
 &pcie0_phy {
 	qcom,refclk-always-on;
 	status = "okay";
+};
+
+&qps615_switch {
+	dummy-supply = <&qps615_rc1_switch>;
 };
 
 &pcie1 {

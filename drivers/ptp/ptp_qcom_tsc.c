@@ -8,125 +8,10 @@
 
 #define pr_fmt(fmt) "qcom_tsc: %s: " fmt, __func__
 
-#include <linux/delay.h>
-#include <linux/clk.h>
-#include <linux/device.h>
-#include <linux/err.h>
-#include <linux/gpio.h>
-#include <linux/init.h>
-#include <linux/kernel.h>
-#include <linux/module.h>
-#include <linux/pinctrl/consumer.h>
-#include <linux/ptp_clock_kernel.h>
-#include <linux/platform_device.h>
-#include <linux/of_irq.h>
-
-/* Register offset definitions */
-#define TSCSS_TSC_CONTROL_CNTCR			0x0
-#define TSCSS_TSC_PIPELINE_STAGES               0x4
-#define TSCSS_TSC_CONTROL_CNTCV_LO		0x8
-#define TSCSS_TSC_CONTROL_CNTCV_HI		0xC
-#define TSCSS_TSC_CONTROL_CNTCV_FRAC		0x10
-#define TSCSS_TSC_SLEEP_INCR_VAL_LO		0x24
-#define TSCSS_TSC_SLEEP_INCR_VAL_HI		0x28
-#define TSCSS_TSC_DRIFT_CORRECT_INCR_VAL	0x2C
-#define TSCSS_TSC_DRIFT_CORRECT_DURATION	0x30
-#define TSCSS_TSC_DRIFT_CORRECT_DURATION2	0x34
-#define TSCSS_TSC_DRIFT_CORRECT_CMD		0x38
-#define TSCSS_TSC_DRIFT_CORRECT_CMD2		0x3C
-#define TSCSS_TSC_ROLLOVER_VAL			0x3C
-#define TSCSS_TSC_SPARE				0x40
-#define TSCSS_TSC_OFFSET_LO			0x50
-#define TSCSS_TSC_OFFSET_HI			0x54
-#define TSCSS_TSC_FUSA_CFG_STAT			0xF54
-#define TSCSS_TSC_READ_CNTCV_LO			0x1000
-#define TSCSS_TSC_READ_CNTCV_HI			0x1004
-#define TSCSS_TSC_HW_PRELOAD_VAL_LO		0x0060
-#define TSCSS_TSC_HW_PRELOAD_VAL_HI		0x0064
-
-#define TSCSS_TSC_SLICE_ETU_CFG			0x0
-#define TSCSS_TSC_SLICE_ETU_STATUS		0x4
-#define TSCSS_ETU_SLICE_TSC_TS_LO		0x8
-#define TSCSS_ETU_SLICE_TSC_TS_HI		0xC
-#define TSCSS_ETU_SLICE_TS_EVENT_TYPE		0x10
-#define TSCSS_ETU_SLICE_GCTR_TS_LO		0x20
-#define TSCSS_ETU_SLICE_GCTR_TS_HI		0x24
-#define TSCSS_ETU_SLICE_FIFO_CLR		0x30
-#define TSCSS_ETU_SLICE_SW_TRIG_CFG		0x34
-#define TSCSS_ETU_SLICE_TIMER_TRIG_PERIOD	0x38
-#define MAX_ETU_SLICE				32
-
-#define TSCSS_TSC_TIMER_TSC_SOF_PERIOD		0x0
-#define TSCSS_TSC_TIMER_PULSE_WIDTH_REG		0x4
-#define TSCSS_TSC_TIMER_PPS			0x8
-#define TSCSS_TSC_TIMER_CFG			0xC
-#define TSCSS_TSC_TIMER_PHASE_OFFSET		0x10
-#define TSCSS_TSC_TIMER_FUSA_STATUS		0xF4
-#define TSCSS_TIMER_COUNT			16
-#define TSCSS_RESOLUTION			4
-#define TSCSS_TSC_TIMER_BASE(base, idx, offset) \
-			(base + idx * 0x100 + offset)
-
-#define TSCSS_DRIFT_CORR_PPM			1000000L
-#define TSCSS_MIN_SUBPERIOD			6
-#define INCR_VAL				0x8
-#define TSC_PRELOAD_POLLING_DELAY_MS		100
-#define NSEC_SHFT				32
-#define NSEC_MASK				GENMASK_ULL(31, 0)
-#define NSEC					1000000000ULL
-#define XO_MHZ					19200000
-#define TSCSS_TSC_ETU_SLICE_BASE(reg_base, num, offset)	\
-			(reg_base + num * 0x1000 + offset)
-#define TSC_WRITE_READBACK_RETRIES		2
-#define TSC_RESOLUTION				0x4
-
-struct qcom_etu_slice {
-	char name[10];
-	struct ptp_clock *ptp_clock;
-	void __iomem *etu_baseaddr;
-	u64 etu_tsc_timestamp;
-	u64 last_sec;
-	u64 global_qtimer;
-	int extts_enable;
-	int extts_irq;
-	int extts_index;
-	int extts_event_sel;
-	int extts_slice_num;
-	int extts_event_type;
-	u32 etu_tsc_sec;
-	u32 etu_tsc_nsec;
-	u32 etu_gctr_sec;
-	u32 etu_gctr_nsec;
-	bool extts_present;
-};
-
-struct qcom_ptp_tsc {
-	struct	device *dev;
-	void __iomem *baseaddr;
-	void __iomem *etu_baseaddr;
-	void __iomem *timer_baseaddr;
-	void __iomem *mux_addr;
-	struct clk *tsc_cfg_ahb_clk;
-	struct clk *tsc_cntr_clk;
-	struct clk *tsc_etu_clk;
-	struct ptp_clock *ptp_clock;
-	struct ptp_clock_info  ptp_clock_info;
-	struct qcom_etu_slice etu_slice[MAX_ETU_SLICE];
-	int pps_enable;
-	int total_etu_cnt;
-	u32 pulse_gen_ref_cnt;
-	bool is_jump;
-	bool tsc_nsec_update;
-	bool tsc_hw_preload;
-	bool frame_pulse_gen;
-	spinlock_t reg_lock;
-	struct delayed_work tsc_preload_poll_work;
-	bool tsc_safety;
-	u32 configured_slice_mask;
-};
+#include "ptp_qcom_tsc.h"
 
 /* Write and readback safety critical registers */
-static inline void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_mask)
+void tsc_write_readback(struct qcom_ptp_tsc *timer, void __iomem *address, u32 regval, u32 rb_mask)
 {
 	int retries = TSC_WRITE_READBACK_RETRIES;
 	u32 readback;
@@ -143,7 +28,8 @@ static inline void tsc_write_readback(void __iomem *address, u32 regval, u32 rb_
 	}
 
 	pr_err("TSC Readback failed : expected = 0x%x, actual = 0x%x\n",
-		regval, readl_relaxed(address));
+		regval, readback);
+	qcom_tsc_notify_fault(timer, TSC_FAULT_READBACK_FAIL);
 }
 
 static void tsc_preload_poll(struct work_struct *work)
@@ -156,7 +42,8 @@ static void tsc_preload_poll(struct work_struct *work)
 	/* Check for the HW_PRELOAD_STATUS and disable HW_PRELOAD */
 	if (!(regval & BIT(14))) {
 		regval &= ~BIT(2);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
+		tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval,
+				   BIT(2));
 		pr_info("TSC CNTCR: 0x%x HW_PRELOAD is disabled\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR));
 		return;
@@ -185,16 +72,16 @@ static void qcom_tod_read(struct qcom_ptp_tsc *timer, struct timespec64 *ts)
 	sec = readl_relaxed(timer->baseaddr + TSCSS_TSC_READ_CNTCV_HI);
 	nsec = readl_relaxed(timer->baseaddr + TSCSS_TSC_READ_CNTCV_LO);
 
-	pr_debug("CNTR_HI: 0x%x, sec %lld\n",
+	pr_debug("CNTR_HI: 0x%x, sec %u\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI), sec);
-	pr_debug("CNTR_LO: 0x%x nsec %ld\n",
+	pr_debug("CNTR_LO: 0x%x nsec %u\n",
 			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO), nsec);
 
 	if (timer->tsc_nsec_update) {
 		temp = sec;
 		final = (temp << NSEC_SHFT) | nsec;
 		sec = div_u64_rem(final, NSEC, &nsec);
-		pr_debug("tsc_nsec_update: %d, sec %lld, nsec %ld\n",
+		pr_debug("tsc_nsec_update: %d, sec %u, nsec %u\n",
 						timer->tsc_nsec_update, sec, nsec);
 	}
 
@@ -210,7 +97,7 @@ static void qcom_ptp_enable_tsc_hw_preload(struct qcom_ptp_tsc *timer, struct ti
 	/* Enable HW_PRELOAD */
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval |= BIT(2);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(2));
 
 	/* Program PRELOAD registers */
 	writel_relaxed(ts.tv_sec, timer->baseaddr + TSCSS_TSC_HW_PRELOAD_VAL_HI);
@@ -264,7 +151,7 @@ static int qcom_ptp_update_tsc_cntr(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
 	regval |= BIT(0);
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
 
 	return 0;
 }
@@ -292,31 +179,77 @@ static void qcom_ptp_update_tsc_offset(struct qcom_ptp_tsc *timer,
 /*
  * PTP clock operations
  */
+static bool qcom_ptp_drift_type_matches(u32 duration, bool neg_adj)
+{
+	bool current_neg_adj = !(duration & DRIFT_IS_JUMP);
+
+	return current_neg_adj == neg_adj;
+}
+
+static void qcom_ptp_set_drift_enable(struct qcom_ptp_tsc *timer, u32 cmd, bool enable)
+{
+	cmd = enable ? (cmd | DRIFT_EN) : (cmd & ~DRIFT_EN);
+
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, DRIFT_EN);
+}
+
+static int qcom_ptp_disable_drift_corr(struct qcom_ptp_tsc *timer, u32 cmd)
+{
+	int ret;
+
+	qcom_ptp_set_drift_enable(timer, cmd, false);
+
+	ret = readl_poll_timeout(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd,
+				 !(cmd & DRIFT_STATUS), DRIFT_POLL_US, DRIFT_DISABLE_TIMEOUT_US);
+	if (ret)
+		pr_err("timed out disabling dynamic drift correction, cmd=%#x\n", cmd);
+
+	return ret;
+}
+
+static void qcom_ptp_program_drift_corr(struct qcom_ptp_tsc *timer, u32 duration, bool neg_adj,
+					u32 subperiod)
+{
+	duration = neg_adj ? (duration & ~DRIFT_IS_JUMP) : (duration | DRIFT_IS_JUMP);
+
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, duration,
+			   DRIFT_IS_JUMP);
+	writel_relaxed(INCR_VAL, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_INCR_VAL);
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
+			   DRIFT_SUBPERIOD_MASK);
+}
+
 static int qcom_ptp_enable_drift_corr(struct qcom_ptp_tsc *timer, bool neg_adj, u32 subperiod)
 {
-	u32 cfg, cmd;
+	u32 duration, cmd;
+	int ret;
 
-	cfg = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION);
-	if (!neg_adj) {
-		cfg |= BIT(31);
-		timer->is_jump = true;
-	} else {
-		cfg &= ~BIT(31);
-		timer->is_jump = false;
+	duration = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION);
+	cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
+
+	/*
+	 * SUBPERIOD may be changed while dynamic drift correction is active.
+	 * JUMP_SWALLOW and INCR_VAL may only be changed while it is inactive.
+	 */
+	if ((cmd & DRIFT_STATUS) && qcom_ptp_drift_type_matches(duration, neg_adj)) {
+		tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2,
+				   subperiod, DRIFT_SUBPERIOD_MASK);
+		return 0;
 	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION, cfg, BIT(31));
+	if (cmd & DRIFT_STATUS) {
+		ret = qcom_ptp_disable_drift_corr(timer, cmd);
+		if (ret)
+			return ret;
 
-	writel_relaxed(INCR_VAL, timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_INCR_VAL);
+		cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
+	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_DURATION2, subperiod,
-			GENMASK(27, 0));
+	qcom_ptp_program_drift_corr(timer, duration, neg_adj, subperiod);
+	qcom_ptp_set_drift_enable(timer, cmd, true);
 
-	cmd = readl_relaxed(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD);
-	cmd |= BIT(2);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_DRIFT_CORRECT_CMD, cmd, BIT(2));
-
-	pr_debug("is_jump:%d cfg: %u subperiod:%u cmd:%u\n", timer->is_jump, cfg, subperiod, cmd);
+	pr_debug("configured drift correction: neg_adj=%d duration=%#x subperiod=%u cmd=%#x\n",
+		 neg_adj, duration, subperiod, cmd | DRIFT_EN);
 
 	return 0;
 }
@@ -325,45 +258,44 @@ static int qcom_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 			ptp_clock_info);
-	long ppm = scaled_ppm_to_ppb(scaled_ppm)/1000;
+	long ppb = scaled_ppm_to_ppb(scaled_ppm);
 	bool neg_adj = false;
 	u32 subperiod;
+	int ret;
 
-	if (ppm == 0)
+	if (ppb == 0)
 		return 0;
 
-	if (ppm < 0) {
+	if (ppb < 0) {
 		neg_adj = true;
-		ppm = -ppm;
+		ppb = -ppb;
 	}
 
 	/*
-	 * ppm is the no. of cycles drifting per 1000000 cycles
-	 * One cycle drift happens every N cycles
-	 * N is calculated as N = 1 cycle * 1000000 / ppm
-	 * So for every N cycles, 1 cycle correction should be applied,
-	 * which is the subperiod.
+	 * ppb is the frequency drift in parts-per-billion. subperiod is the
+	 * interval (in cycles) at which a 1-cycle drift correction is applied.
 	 */
-	subperiod = TSCSS_DRIFT_CORR_PPM / ppm;
-	subperiod = (subperiod < TSCSS_MIN_SUBPERIOD) ? TSCSS_MIN_SUBPERIOD : subperiod;
+	subperiod = NSEC_PER_SEC / ppb;
+	subperiod = clamp_val(subperiod, TSCSS_MIN_SUBPERIOD, DRIFT_SUBPERIOD_MASK);
 
-	qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
+	mutex_lock(&timer->reg_lock);
+	ret = qcom_ptp_enable_drift_corr(timer, neg_adj, subperiod);
+	mutex_unlock(&timer->reg_lock);
 
-	return 0;
+	return ret;
 }
 
 static int qcom_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 {
-	unsigned long flags;
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 			ptp_clock_info);
 	struct timespec64 offset;
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 
 	if (timer->pulse_gen_ref_cnt) {
 		pr_err("Frame pulse generation must be disabled for offset correction\n");
-		spin_unlock_irqrestore(&timer->reg_lock, flags);
+		mutex_unlock(&timer->reg_lock);
 		return -EOPNOTSUPP;
 	}
 
@@ -372,20 +304,19 @@ static int qcom_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 
 	qcom_ptp_update_tsc_offset(timer, offset);
 
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 
 	return 0;
 }
 
 static int qcom_ptp_gettime(struct ptp_clock_info *ptp, struct timespec64 *ts)
 {
-	unsigned long flags;
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 								ptp_clock_info);
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 	qcom_tod_read(timer, ts);
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 	return 0;
 }
 
@@ -399,10 +330,9 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc, ptp_clock_info);
 	struct timespec64 delta, tod;
 	struct timespec64 offset;
-	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 
 	pr_debug("TS.sec %lld TS.tv_nsec %ld\n", ts->tv_sec,  ts->tv_nsec);
 
@@ -413,7 +343,7 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 
 		ret = qcom_ptp_update_tsc_cntr(timer, offset);
 
-		spin_unlock_irqrestore(&timer->reg_lock, flags);
+		mutex_unlock(&timer->reg_lock);
 		return ret;
 	}
 
@@ -428,7 +358,7 @@ static int qcom_ptp_settime(struct ptp_clock_info *ptp, const struct timespec64 
 	/* Update the Counter */
 	qcom_ptp_update_tsc_offset(timer, delta);
 
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 	return 0;
 }
 
@@ -488,7 +418,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	pr_debug("etu_tsc_sec:%u etu_tsc_nsec:%u etu_tsc_timestamp:%llu\n",
 			etu->etu_tsc_sec, etu->etu_tsc_nsec, etu->etu_tsc_timestamp);
 
-	pr_debug("etu_gctr_sec:%u etu_gctr_nsec:%u global_qtimer:%x\n",
+	pr_debug("etu_gctr_sec:%u etu_gctr_nsec:%u global_qtimer:%llx\n",
 			etu->etu_gctr_sec, etu->etu_gctr_nsec, etu->global_qtimer);
 
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr,
@@ -496,7 +426,7 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	regval &= ~BIT(17);
 	regval &= ~BIT(16);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
 				TSCSS_TSC_SLICE_ETU_CFG), regval, GENMASK(17, 16));
 
 	/* FIFO CLR */
@@ -506,15 +436,14 @@ static void qcom_etu_event_handler(struct qcom_etu_slice *etu, struct qcom_ptp_t
 	/* Enable GCTR_TS_EN & TSCTR_TS_EN*/
 	regval |= BIT(16) | BIT(17);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr, etu->extts_slice_num,
 				 TSCSS_TSC_SLICE_ETU_CFG), regval, GENMASK(17, 16));
 }
 
 static irqreturn_t qcom_etu_irq_handler(int irq, void *data)
 {
 	struct qcom_etu_slice *etu = (struct qcom_etu_slice *)data;
-	struct ptp_clock_event extts_event;
-	u32 regval, status;
+	u32 status;
 
 	status = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(etu->etu_baseaddr,
 					etu->extts_slice_num, TSCSS_TSC_SLICE_ETU_STATUS));
@@ -551,45 +480,6 @@ static irqreturn_t qcom_etu_summary_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t qcom_fusa_irq_handler(int irq, void *data)
-{
-	struct qcom_ptp_tsc *timer = data;
-	u32 regval, cfg;
-	int i;
-
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
-
-	/* Check if counter error or valid error */
-	if (regval & BIT(1) || regval & BIT(2)) {
-		regval |= BIT(0);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
-
-		regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT);
-		regval &= ~BIT(0);
-		tsc_write_readback(timer->baseaddr + TSCSS_TSC_FUSA_CFG_STAT, regval, BIT(0));
-	}
-
-	/* Check all the timers and clear the error */
-	for (i = 0; i < TSCSS_TIMER_COUNT; i++) {
-		regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr,
-					i, TSCSS_TSC_TIMER_FUSA_STATUS));
-		/* Check if pulse width, pps or approx error occurred */
-		if (regval & BIT(0) || regval & BIT(1) || regval & BIT(2)) {
-			cfg = readl_relaxed(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr,
-					    i, TSCSS_TSC_TIMER_CFG));
-			cfg |= BIT(31);
-			tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, i,
-				TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
-
-			cfg &= ~BIT(31);
-			tsc_write_readback(TSCSS_TSC_TIMER_BASE(timer->timer_baseaddr, i,
-				TSCSS_TSC_TIMER_CFG), cfg, BIT(31));
-		}
-	}
-
-	return IRQ_HANDLED;
-}
-
 static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 {
 	void __iomem *base = timer->etu_baseaddr;
@@ -599,8 +489,8 @@ static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG));
 	regval |= (timer->etu_slice[slice].extts_event_sel << 4) & GENMASK(9, 4);
 
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG), regval,
-			GENMASK(9, 4));
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG),
+			   regval, GENMASK(9, 4));
 
 	regval = readl_relaxed(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG));
 
@@ -611,8 +501,8 @@ static void qcom_tsc_configure_etu(struct qcom_ptp_tsc *timer, int slice)
 
 	/* Enable rising edge config */
 	regval |= BIT(0);
-	tsc_write_readback(TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG), regval,
-			BIT(0));
+	tsc_write_readback(timer, TSCSS_TSC_ETU_SLICE_BASE(base, slice, TSCSS_TSC_SLICE_ETU_CFG),
+			   regval, BIT(0));
 
 	/* Enable SW trigger for slice with event_sel as 0.*/
 	if (timer->etu_slice[slice].extts_event_sel == 0)
@@ -634,7 +524,7 @@ static void qcom_tsc_set_timer_phase(struct qcom_ptp_tsc *timer,
 
 	regval = rq->perout.phase.sec * NSEC + rq->perout.phase.nsec;
 	do_div(regval, TSCSS_RESOLUTION);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_PHASE_OFFSET), regval, GENMASK(31, 0));
 }
 
@@ -647,7 +537,8 @@ static void qcom_tsc_disable_timer(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base, index,
 				TSCSS_TSC_TIMER_CFG));
 	regval &= ~BIT(0);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, index, TSCSS_TSC_TIMER_CFG), regval, BIT(0));
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, index, TSCSS_TSC_TIMER_CFG), regval,
+			   BIT(0));
 
 	pr_debug("Frame pulse generation for timer%d disabled\n", index);
 }
@@ -662,7 +553,6 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 				     struct ptp_clock_request *rq)
 {
 	void __iomem *base = timer->timer_baseaddr;
-	unsigned long flags;
 	u32 regval;
 
 	/* If the timer is already enabled, update only phase offset */
@@ -674,7 +564,7 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 
 	/* Configure the delay between 2 frame pulses */
 	regval = rq->perout.period.sec * NSEC + rq->perout.period.nsec;
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_TSC_SOF_PERIOD), regval, GENMASK(31, 0));
 
 	/* Fractional frame rate */
@@ -688,7 +578,7 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 	if (rq->perout.flags & PTP_PEROUT_DUTY_CYCLE) {
 		regval = rq->perout.on.sec * NSEC + rq->perout.on.nsec;
 		do_div(regval, TSCSS_RESOLUTION);
-		tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+		tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 				TSCSS_TSC_TIMER_PULSE_WIDTH_REG), regval, GENMASK(31, 0));
 	}
 
@@ -696,19 +586,19 @@ static void qcom_tsc_configure_timer(struct qcom_ptp_tsc *timer,
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base,
 				rq->perout.index, TSCSS_TSC_TIMER_CFG));
 	regval |= BIT(2);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 			TSCSS_TSC_TIMER_CFG), regval, BIT(2));
 
 	/* Enable the timer */
 	regval = readl_relaxed(TSCSS_TSC_TIMER_BASE(base,
 				rq->perout.index, TSCSS_TSC_TIMER_CFG));
 	regval |= BIT(0);
-	tsc_write_readback(TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
+	tsc_write_readback(timer, TSCSS_TSC_TIMER_BASE(base, rq->perout.index,
 			TSCSS_TSC_TIMER_CFG), regval, BIT(0));
 
-	spin_lock_irqsave(&timer->reg_lock, flags);
+	mutex_lock(&timer->reg_lock);
 	timer->pulse_gen_ref_cnt++;
-	spin_unlock_irqrestore(&timer->reg_lock, flags);
+	mutex_unlock(&timer->reg_lock);
 
 	/* Add phase offset to the o/p pulse */
 	if (rq->perout.flags & PTP_PEROUT_PHASE) {
@@ -722,8 +612,6 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 	struct qcom_ptp_tsc *timer = container_of(ptp, struct qcom_ptp_tsc,
 							ptp_clock_info);
 	struct timespec64 ts;
-	unsigned long flags;
-	u32 regval;
 	int slice;
 
 	pr_debug("Request Type %d\n", rq->type);
@@ -765,7 +653,7 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 				/* Get the current timer value */
 				qcom_tod_read(timer, &ts);
 			} else {
-				pr_debug("PTP_CLK_REQ_PEROUT: sec:%u nsec:%u\n",
+				pr_debug("PTP_CLK_REQ_PEROUT: sec:%lld nsec:%u\n",
 					rq->perout.period.sec, rq->perout.period.nsec);
 				ts.tv_sec = rq->perout.period.sec;
 				ts.tv_nsec = rq->perout.period.nsec;
@@ -785,9 +673,9 @@ static int qcom_ptp_enable(struct ptp_clock_info *ptp,
 					qcom_tsc_set_timer_phase(timer, rq);
 				} else {
 					qcom_tsc_disable_timer(timer, rq->perout.index);
-					spin_lock_irqsave(&timer->reg_lock, flags);
+					mutex_lock(&timer->reg_lock);
 					timer->pulse_gen_ref_cnt--;
-					spin_unlock_irqrestore(&timer->reg_lock, flags);
+					mutex_unlock(&timer->reg_lock);
 				}
 			}
 			pr_debug("PTP_CLK_REQ_PEROUT: Configured timer%d on=%d\n",
@@ -864,6 +752,8 @@ static DEVICE_ATTR_RW(tsc_src_ctrl);
 static int qcom_ptp_tsc_remove(struct platform_device *pdev)
 {
 	struct qcom_ptp_tsc *timer = platform_get_drvdata(pdev);
+
+	ptp_qcom_fusa_tsc_exit(pdev);
 
 	if (timer->ptp_clock) {
 		if (timer->mux_addr)
@@ -967,53 +857,6 @@ static int qcom_tsc_etu_get_data(struct platform_device *pdev,
 	return 0;
 }
 
-static int qcom_tsc_self_test(struct qcom_ptp_tsc *timer)
-{
-	u32 regval;
-
-	/* Disable the TSC counter. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~BIT(0);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, BIT(0));
-
-	/* Initiate the counter with known value.(0x11111111) */
-	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
-	writel_relaxed(0x11111111, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI);
-
-	/* Update the INCR value as 0x1. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~(GENMASK(11, 8));
-	regval |= (0x1 << 8);
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, regval, GENMASK(11, 8));
-
-	/* Write the STEP_INCR once. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval |= BIT(12);
-	writel_relaxed(regval, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-
-	/* Read counter and compare the counter value. */
-	if (readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO) -
-			0x11111111 != TSC_RESOLUTION) {
-		pr_err("TSC self test failed counter diff = 0x%x\n",
-			readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO) -
-			0x11111111);
-		return -EINVAL;
-	}
-
-	/* Clear the STEP_INCR bit. */
-	regval = readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	regval &= ~BIT(12);
-	writel_relaxed(regval, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-	readl_relaxed(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR);
-
-	/* Reset the counter to 0. */
-	writel_relaxed(0x0, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_LO);
-	writel_relaxed(0x0, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCV_HI);
-
-	return 0;
-}
-
 static int tsc_mux_src_ctrl(struct platform_device *pdev, struct qcom_ptp_tsc *timer)
 {
 	struct resource *r_mem;
@@ -1043,7 +886,7 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	struct qcom_ptp_tsc *timer;
 	struct resource *r_mem;
 	u32 cntr_val, pipeline_stages;
-	int fusa_irq, ret;
+	int ret;
 
 	timer = devm_kzalloc(&pdev->dev, sizeof(*timer), GFP_KERNEL);
 	if (!timer)
@@ -1068,10 +911,10 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	}
 
 	timer->timer_baseaddr = devm_ioremap_resource(&pdev->dev, r_mem);
-	if (IS_ERR(timer->baseaddr))
-		return PTR_ERR(timer->baseaddr);
+	if (IS_ERR(timer->timer_baseaddr))
+		return PTR_ERR(timer->timer_baseaddr);
 
-	spin_lock_init(&timer->reg_lock);
+	mutex_init(&timer->reg_lock);
 
 	timer->tsc_cfg_ahb_clk = devm_clk_get(&pdev->dev, "cfg_ahb");
 	if (IS_ERR(timer->tsc_cfg_ahb_clk)) {
@@ -1121,21 +964,10 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 	timer->frame_pulse_gen = of_property_read_bool(pdev->dev.of_node,
 							"qcom,tsc-frame-pulse-gen");
 
-	timer->tsc_safety = of_property_read_bool(pdev->dev.of_node,
-							"qcom,tsc-safety");
-
 	if (timer->tsc_hw_preload)
 		INIT_DEFERRABLE_WORK(&timer->tsc_preload_poll_work, tsc_preload_poll);
 
 	timer->ptp_clock_info = qcom_ptp_clock_info;
-
-	if (timer->tsc_safety) {
-		ret = qcom_tsc_self_test(timer);
-		if (ret) {
-			pr_debug("Failed in self test\n");
-			return ret;
-		}
-	}
 
 	timer->ptp_clock = ptp_clock_register(&timer->ptp_clock_info, &pdev->dev);
 	if (IS_ERR(timer->ptp_clock)) {
@@ -1159,29 +991,24 @@ static int qcom_ptp_tsc_probe(struct platform_device *pdev)
 		writel_relaxed(0x3B9AC9FF, timer->baseaddr + TSCSS_TSC_ROLLOVER_VAL);
 	} else {
 		cntr_val = 0x1CC;
-		fusa_irq = platform_get_irq_byname(pdev, "tscss_fusa_irq");
-		if (fusa_irq < 0) {
-			dev_warn(&pdev->dev, "FUSA IRQ not available: %d\n", fusa_irq);
-		} else {
-			ret = devm_request_irq(timer->dev, fusa_irq, qcom_fusa_irq_handler,
-						IRQF_TRIGGER_RISING, "tscss_fusa_irq",
-						timer);
-			if (ret)
-				pr_debug("Failed to request fusa IRQ\n");
-			else
-				pr_debug("Fusa IRQ registered ret%d\n", ret);
-		}
 	}
 
-	tsc_write_readback(timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, cntr_val, GENMASK(11, 0));
+	tsc_write_readback(timer, timer->baseaddr + TSCSS_TSC_CONTROL_CNTCR, cntr_val,
+			   GENMASK(11, 0));
 
 	pr_info("TSC CNTR 0x%x tsc-nsec-update %d tsc-hw-preload %d\n",
 		readl_relaxed(timer->baseaddr), timer->tsc_nsec_update, timer->tsc_hw_preload);
 
 	platform_set_drvdata(pdev, timer);
 
+	ret = ptp_qcom_fusa_tsc_init(pdev);
+	if (ret && ret != -ENODEV)
+		goto out;
+
 	return 0;
 out:
+	if (!IS_ERR_OR_NULL(timer->ptp_clock))
+		ptp_clock_unregister(timer->ptp_clock);
 	timer->ptp_clock = NULL;
 	return ret;
 }
@@ -1190,7 +1017,7 @@ static const struct of_device_id tsc_of_match[] = {
 	{ .compatible = "qcom,tsc", },
 	{ /* end of table */ }
 };
-MODULE_DEVICE_TABLE(of, timer_tsc_of_match);
+MODULE_DEVICE_TABLE(of, tsc_of_match);
 
 static struct platform_driver qcom_ptp_tsc_driver = {
 	.probe  = qcom_ptp_tsc_probe,
