@@ -1538,6 +1538,13 @@ static int vote_clock_on(struct uart_port *uport)
 		dev_err(uport->dev, "Failed to vote clock on\n");
 		return ret;
 	}
+	/*
+	 * Client has explicitly voted the port on. If the wakeup worker had
+	 * already resumed the port, no runtime_resume happened for this vote,
+	 * so stop the wakeup-byte filtering here and release the worker.
+	 */
+	atomic_set(&port->check_wakeup_byte, 0);
+	complete(&port->wakeup_comp);
 	port->ioctl_count++;
 	usage_count = atomic_read(&uport->dev->power.usage_count);
 	UART_LOG_DBG(port->ipc_log_pwr, uport->dev,
