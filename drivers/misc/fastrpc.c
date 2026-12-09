@@ -2349,6 +2349,7 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 	struct device *dev = fl->sctx->dev;
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
 	struct fastrpc_invoke_v2 ioctl = {0};
+	unsigned long flags;
 	int err = 0;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
@@ -2366,19 +2367,32 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
 
 	if (buf) {
 		err = fastrpc_req_munmap_impl(fl, buf);
+		if (err) {
+			/* keep it tracked so the exit path can clean it up */
+			spin_lock(&fl->lock);
+			list_add_tail(&buf->node, &fl->mmaps);
+			spin_unlock(&fl->lock);
+		}
 		return err;
 	}
 
-	spin_lock(&fl->lock);
+	/* rhmaps is protected by cctx->lock; unlink before the buffer is freed */
+	spin_lock_irqsave(&fl->cctx->lock, flags);
 	list_for_each_entry_safe(iter, b, &fl->cctx->rhmaps, node) {
 		if ((iter->raddr == req.vaddrout) && (iter->size == req.size)) {
+			list_del(&iter->node);
 			buf = iter;
 			break;
 		}
 	}
-	spin_unlock(&fl->lock);
+	spin_unlock_irqrestore(&fl->cctx->lock, flags);
 	if (buf) {
 		err = fastrpc_req_munmap_impl(fl, buf);
+		if (err) {
+			spin_lock_irqsave(&fl->cctx->lock, flags);
+			list_add_tail(&buf->node, &fl->cctx->rhmaps);
+			spin_unlock_irqrestore(&fl->cctx->lock, flags);
+		}
 		return err;
 	}
 	spin_lock(&fl->lock);
@@ -2564,10 +2578,18 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	return 0;
 
 err_assign:
-	if (req.flags != ADSP_MMAP_ADD_PAGES && req.flags != ADSP_MMAP_REMOTE_HEAP_ADDR)
+	if (req.flags != ADSP_MMAP_ADD_PAGES && req.flags != ADSP_MMAP_REMOTE_HEAP_ADDR) {
 		fastrpc_map_put(map);
-	else
+	} else {
+		/*
+		 * munmap_impl() frees buf on success; on failure the DSP may
+		 * still map it, so leak it rather than free it. Do not fall
+		 * through to err_invoke (double free).
+		 */
 		fastrpc_req_munmap_impl(fl, buf);
+		return err;
+	}
+
 err_invoke:
 	if (map)
 		fastrpc_map_put(map);
