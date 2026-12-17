@@ -7,7 +7,7 @@ def register_modules(registry):
             "drivers/i2c/i2c-dev.c",
         ],
         # Consolidate already provides i2c-dev in its base kernel.
-        target_variants = ["shikra_perf"],
+        target_variants = ["shikra_perf", "shikra_tiny_perf"],
     )
 
     registry.register(
