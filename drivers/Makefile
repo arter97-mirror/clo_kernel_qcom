@@ -51,6 +51,7 @@ obj-y += phy/qualcomm/
 obj-y += pinctrl/qcom/
 obj-y += power/
 obj-y += powercap/qcom/
+obj-$(CONFIG_QCOM_QSH_BRIDGE) += qsh_bridge/
 obj-y += ptp/
 obj-y += pwm/
 obj-y += regulator/

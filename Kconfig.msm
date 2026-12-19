@@ -92,6 +92,8 @@ source "$(KCONFIG_EXT_PREFIX)drivers/power/supply/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/powercap/qcom/Kconfig"
 
+source "$(KCONFIG_EXT_PREFIX)drivers/qsh_bridge/Kconfig"
+
 source "$(KCONFIG_EXT_PREFIX)drivers/ptp/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/pwm/Kconfig"
